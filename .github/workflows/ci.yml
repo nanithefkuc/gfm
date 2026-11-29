@@ -92,22 +92,77 @@ jobs:
       # so the job runs the argument sets the moment `MIRI` carries any.
       - run: just unsafe-check
 
-  cover:
-    name: coverage gate
+  coverage-shard:
+    name: coverage shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [native, v4x, v3_gfni_crypto]
+    env:
+      SDE_URL: https://downloadmirror.intel.com/924984/sde-external-10.13.1-2026-07-28-lin.tar.xz
+      SDE_SHA256: 94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@v2
         with:
-          tool: just,cargo-llvm-cov,cargo-nextest
-      - uses: Swatinem/rust-cache@v2
-      # One instrumented run per tier plus the no-default-features closure,
-      # merged, then the line gate from `COV_MIN`. `COV_IGNORE` is empty, so
-      # every line of the crate counts.
-      - run: just cover
+          tool: just,cargo-llvm-cov@0.9.0,cargo-nextest@0.9.148
+      - name: runner CPU
+        run: |
+          lscpu | grep 'Model name' || true
+          for flag in avx2 gfni vaes avx512f avx512bw avx512vl; do
+            if grep -qw "$flag" /proc/cpuinfo; then echo "$flag: yes"; else echo "$flag: no"; fi
+          done
+      - name: install Intel SDE
+        if: matrix.shard != 'native'
+        run: |
+          curl -sSfL --retry 5 --retry-all-errors "$SDE_URL" -o "$RUNNER_TEMP/sde.tar.xz"
+          echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/sde"
+          tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP/sde" --strip-components=1
+          echo "SDE_PATH=$RUNNER_TEMP/sde" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$GITHUB_WORKSPACE/.github/scripts/sde-runner.sh" >> "$GITHUB_ENV"
+      - name: emulated tier executes
+        if: matrix.shard != 'native'
+        run: >
+          SIMD_BACKEND=${{ matrix.shard }} GFM_REQUIRE_TIER=${{ matrix.shard }}
+          just test --locked --test backend -- --nocapture
+      # The native shard runs unforced, portable, and lower-tier passes;
+      # the other shards enforce their requested higher tiers under SDE.
+      - run: just cover-shard ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.shard }}
+          path: coverage-${{ matrix.shard }}/
+          if-no-files-found: error
+          retention-days: 3
+
+  cover:
+    name: coverage gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: coverage-shard
+    if: always()
+    steps:
+      - name: every shard succeeded
+        run: test '${{ needs.coverage-shard.result }}' = success
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-llvm-cov@0.9.0,cargo-nextest@0.9.148
+      # The shards' profraw files and identity records, one directory per
+      # artifact: `coverage-native/`, `coverage-v4x/`, `coverage-v3_gfni_crypto/`.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+      - run: just cover-merge
 
   cross:
     name: cross-build ${{ matrix.target }}

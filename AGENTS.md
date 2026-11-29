@@ -29,6 +29,8 @@ just test-tiers
 just lint
 just doc
 just msrv
+just cover-shard SHARD
+just cover-merge
 just validate
 ```
 
@@ -190,6 +192,19 @@ Record resolved field backends when collecting measurements. The fingerprint
 test writes the requested override and resolved field backends directly to stderr,
 including during captured tier-test runs. Other architecture runs must account
 for their actual field backend rather than treating x86 requests as coverage.
+
+Hosted coverage does not rely on the runner CPU for `v4x` and
+`v3_gfni_crypto`. The `native` shard runs the unforced all-feature pass, the
+forced `v3`, `v2`, and `scalar` passes, and the no-default-feature pass. The
+`COV_EMULATED_TIERS` shards route tests through `.github/scripts/sde-runner.sh`
+via `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER` to emulate Sapphire Rapids
+with Intel SDE. Every forced pass sets `GFM_REQUIRE_TIER`; `tests/backend.rs`
+checks the expected backend for all five binary field presentations, including
+the scalar strategies for `Gf32` and `Gf64` on `v3` and `v2`. Any other
+fallback fails the pass. `just cover-merge` checks each shard's identity record
+and merges the profiles before applying the `COV_MIN` line gate. Coverage paths
+are relative to the crate root so profiles can be merged across checkouts.
+`just cover` remains the single-host form.
 
 ## Safety and tests
 
