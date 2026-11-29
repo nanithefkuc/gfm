@@ -19,7 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::GeometryError;
+use crate::CapacityError;
 use crate::dense::{Perm, invert_in_place};
 
 /// Byte alignment of a bit-matrix base and row pitch: one 64-byte line.
@@ -41,14 +41,29 @@ pub struct BitMatrix {
 
 impl BitMatrix {
     /// Validates the geometry and returns `(row_bytes, pitch_bytes)`.
-    fn geometry(rows: usize, cols: usize) -> Result<(usize, usize), GeometryError> {
-        let row_bytes = fgf::ops::bits::bytes_for(cols);
+    ///
+    /// Rejects every shape whose backing region or indirect row map could
+    /// not be addressed as a single slice.
+    pub(crate) fn geometry(rows: usize, cols: usize) -> Result<(usize, usize), CapacityError> {
+        let capacity = || CapacityError { rows, cols };
+        let map_bytes = rows
+            .checked_mul(core::mem::size_of::<usize>())
+            .ok_or_else(capacity)?;
+        if map_bytes > isize::MAX as usize {
+            return Err(capacity());
+        }
+        let row_bytes = cols.div_ceil(8);
         let pitch_bytes = row_bytes.div_ceil(ALIGN) * ALIGN;
-        rows.checked_mul(pitch_bytes)
-            .ok_or(GeometryError::Overflow {
-                rows,
-                pitch: pitch_bytes,
-            })?;
+        if pitch_bytes > isize::MAX as usize {
+            return Err(capacity());
+        }
+        let region_bytes = rows
+            .checked_mul(pitch_bytes)
+            .and_then(|n| n.checked_add(ALIGN - 1))
+            .is_some_and(|n| isize::try_from(n).is_ok());
+        if !region_bytes {
+            return Err(capacity());
+        }
         Ok((row_bytes, pitch_bytes))
     }
 
@@ -56,8 +71,8 @@ impl BitMatrix {
     ///
     /// # Errors
     ///
-    /// [`GeometryError::Overflow`] if the geometry overflows `usize`.
-    pub fn zeros(rows: usize, cols: usize) -> Result<Self, GeometryError> {
+    /// [`CapacityError`] if the geometry cannot be represented.
+    pub fn zeros(rows: usize, cols: usize) -> Result<Self, CapacityError> {
         let (_, pitch_bytes) = Self::geometry(rows, cols)?;
         let (buf, off) = aligned_zeroed(rows * pitch_bytes);
         Ok(Self {
@@ -74,8 +89,8 @@ impl BitMatrix {
     ///
     /// # Errors
     ///
-    /// [`GeometryError::Overflow`] if the geometry overflows `usize`.
-    pub fn identity(n: usize) -> Result<Self, GeometryError> {
+    /// [`CapacityError`] if the geometry cannot be represented.
+    pub fn identity(n: usize) -> Result<Self, CapacityError> {
         let mut m = Self::zeros(n, n)?;
         for i in 0..n {
             m.set(i, i, true);
@@ -90,27 +105,29 @@ impl BitMatrix {
     ///
     /// # Errors
     ///
-    /// [`GeometryError::Shape`] if the byte count does not match the declared
-    /// shape, [`GeometryError::Overflow`] if the geometry overflows `usize`.
-    pub fn from_rows(rows: usize, cols: usize, data: &[u8]) -> Result<Self, GeometryError> {
-        let (row_bytes, _) = Self::geometry(rows, cols)?;
-        let expected = rows * row_bytes;
-        if data.len() != expected {
-            return Err(GeometryError::Shape {
-                lhs: (rows, cols),
-                rhs: (data.len(), 1),
-            });
-        }
+    /// [`CapacityError`] if the geometry cannot be represented.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `data.len()` is exactly `rows * ceil(cols / 8)`.
+    #[track_caller]
+    pub fn from_rows(rows: usize, cols: usize, data: &[u8]) -> Result<Self, CapacityError> {
+        let expected = rows.checked_mul(cols.div_ceil(8));
+        assert!(
+            expected == Some(data.len()),
+            "BitMatrix::from_rows: data length {} does not match shape ({}, {})",
+            data.len(),
+            rows,
+            cols
+        );
+        let tail_bits = cols % 8;
         let mut m = Self::zeros(rows, cols)?;
+        let row_bytes = m.row_bytes();
         for r in 0..rows {
-            let start = m.map[r] * m.pitch;
-            m.region_mut()[start..start + row_bytes]
-                .copy_from_slice(&data[r * row_bytes..(r + 1) * row_bytes]);
-            if row_bytes > 0 {
-                // Zero every bit past `cols`, up to the end of the copied
-                // bytes; nothing past them exists in the fresh buffer.
-                let row_len = &mut m.region_mut()[start..start + row_bytes];
-                fgf::ops::bits::clear_range(row_len, row_bytes * 8, cols, row_bytes * 8);
+            let dst = m.live_row_mut(r);
+            dst.copy_from_slice(&data[r * row_bytes..(r + 1) * row_bytes]);
+            if tail_bits != 0 {
+                dst[row_bytes - 1] &= (1 << tail_bits) - 1;
             }
         }
         Ok(m)
@@ -162,8 +179,14 @@ impl BitMatrix {
     ///
     /// Panics if either index is out of bounds.
     #[must_use]
+    #[track_caller]
     pub fn get(&self, row: usize, col: usize) -> bool {
-        assert!(row < self.rows && col < self.cols, "index out of bounds");
+        assert!(
+            row < self.rows && col < self.cols,
+            "BitMatrix::get: index ({row}, {col}) out of bounds for {}x{}",
+            self.rows,
+            self.cols
+        );
         let byte = self.region()[self.map[row] * self.pitch + col / 8];
         byte & (1 << (col % 8)) != 0
     }
@@ -199,8 +222,14 @@ impl BitMatrix {
     /// # Panics
     ///
     /// Panics if either index is out of bounds.
+    #[track_caller]
     pub fn set(&mut self, row: usize, col: usize, value: bool) {
-        assert!(row < self.rows && col < self.cols, "index out of bounds");
+        assert!(
+            row < self.rows && col < self.cols,
+            "BitMatrix::set: index ({row}, {col}) out of bounds for {}x{}",
+            self.rows,
+            self.cols
+        );
         let start = self.map[row] * self.pitch + col / 8;
         let byte = &mut self.region_mut()[start];
         if value {
@@ -217,8 +246,13 @@ impl BitMatrix {
     ///
     /// Panics if `r` is out of bounds.
     #[must_use]
+    #[track_caller]
     pub fn row(&self, r: usize) -> &[u8] {
-        assert!(r < self.rows, "row index out of bounds");
+        assert!(
+            r < self.rows,
+            "BitMatrix::row: row {r} out of bounds for {} rows",
+            self.rows
+        );
         let start = self.map[r] * self.pitch;
         &self.region()[start..start + self.row_bytes()]
     }
@@ -230,42 +264,48 @@ impl BitMatrix {
     /// # Panics
     ///
     /// Panics if either index is out of bounds.
+    #[track_caller]
     pub fn swap_rows(&mut self, a: usize, b: usize) {
-        assert!(a < self.rows && b < self.rows, "row index out of bounds");
+        assert!(
+            a < self.rows && b < self.rows,
+            "BitMatrix::swap_rows: rows ({a}, {b}) out of bounds for {} rows",
+            self.rows
+        );
         self.map.swap(a, b);
     }
 
     /// Applies `p` to the row order, as an index operation on the row map.
     ///
-    /// # Errors
+    /// # Panics
     ///
-    /// [`GeometryError::Shape`] if `p` does not act on `rows` positions.
-    /// The matrix is left unchanged in that case.
-    pub fn apply_row_perm(&mut self, p: &Perm) -> Result<(), GeometryError> {
-        if p.len() != self.rows {
-            return Err(GeometryError::Shape {
-                lhs: (self.rows, self.cols),
-                rhs: (p.len(), p.len()),
-            });
-        }
+    /// Panics unless `p` acts on exactly `rows()` positions. The matrix is
+    /// left unchanged in that case.
+    #[track_caller]
+    pub fn apply_row_perm(&mut self, p: &Perm) {
+        assert!(
+            p.len() == self.rows,
+            "BitMatrix::apply_row_perm: permutation length {} does not match {} rows",
+            p.len(),
+            self.rows
+        );
         p.apply(&mut self.map);
-        Ok(())
     }
+
     /// Applies the inverse of `p` to the row order, as an index operation.
     ///
-    /// # Errors
+    /// # Panics
     ///
-    /// [`GeometryError::Shape`] if `p` does not act on `rows` positions.
-    /// The matrix is left unchanged in that case.
-    pub fn apply_row_perm_inv(&mut self, p: &Perm) -> Result<(), GeometryError> {
-        if p.len() != self.rows {
-            return Err(GeometryError::Shape {
-                lhs: (self.rows, self.cols),
-                rhs: (p.len(), p.len()),
-            });
-        }
+    /// Panics unless `p` acts on exactly `rows()` positions. The matrix is
+    /// left unchanged in that case.
+    #[track_caller]
+    pub fn apply_row_perm_inv(&mut self, p: &Perm) {
+        assert!(
+            p.len() == self.rows,
+            "BitMatrix::apply_row_perm_inv: permutation length {} does not match {} rows",
+            p.len(),
+            self.rows
+        );
         p.apply_inv(&mut self.map);
-        Ok(())
     }
 
     /// Physically reorders the rows to match the logical order and resets
@@ -304,9 +344,17 @@ impl BitMatrix {
     /// # Panics
     ///
     /// Panics if `a == b` or either index is out of bounds.
+    #[track_caller]
     pub(crate) fn two_live_rows(&mut self, a: usize, b: usize) -> (&mut [u8], &mut [u8]) {
-        assert!(a != b, "rows must differ");
-        assert!(a < self.rows && b < self.rows, "row index out of bounds");
+        assert!(
+            a != b,
+            "BitMatrix::two_live_rows: rows ({a}, {b}) must differ"
+        );
+        assert!(
+            a < self.rows && b < self.rows,
+            "BitMatrix::two_live_rows: rows ({a}, {b}) out of bounds for {} rows",
+            self.rows
+        );
         let (pa, pb) = (self.map[a], self.map[b]);
         let (lo, hi) = if pa < pb { (pa, pb) } else { (pb, pa) };
         let pitch = self.pitch;
@@ -325,8 +373,13 @@ impl BitMatrix {
     /// Mutably borrows logical row `r`'s live bytes. In-crate callers must
     /// leave the padding bits of the last byte zero; the elimination's range
     /// helpers do, and never write beyond `cols`.
+    #[track_caller]
     pub(crate) fn live_row_mut(&mut self, r: usize) -> &mut [u8] {
-        assert!(r < self.rows, "row index out of bounds");
+        assert!(
+            r < self.rows,
+            "BitMatrix::live_row_mut: row {r} out of bounds for {} rows",
+            self.rows
+        );
         let start = self.map[r] * self.pitch;
         let live = self.row_bytes();
         &mut self.region_mut()[start..start + live]
@@ -356,10 +409,12 @@ impl BitMatrix {
     /// # Panics
     ///
     /// Panics if either column is out of bounds.
+    #[track_caller]
     pub(crate) fn swap_cols(&mut self, c0: usize, c1: usize) {
         assert!(
             c0 < self.cols && c1 < self.cols,
-            "column index out of bounds"
+            "BitMatrix::swap_cols: columns ({c0}, {c1}) out of bounds for {} columns",
+            self.cols
         );
         if c0 == c1 {
             return;
@@ -452,8 +507,13 @@ impl BitMatrix {
     /// # Panics
     ///
     /// Panics if `r` is out of bounds.
+    #[track_caller]
     pub(crate) fn physical_row_index(&self, r: usize) -> usize {
-        assert!(r < self.rows, "row index out of bounds");
+        assert!(
+            r < self.rows,
+            "BitMatrix::physical_row_index: row {r} out of bounds for {} rows",
+            self.rows
+        );
         self.map[r]
     }
 

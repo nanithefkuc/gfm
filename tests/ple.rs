@@ -15,6 +15,7 @@ mod oracles;
 use common::{FanPaar8, FanPaar16, FanPaar32, FanPaar64, Gf8B, Gf16, Gf32, Gf64};
 use common::{draw, noise};
 use fgf::{Elem, FieldBuffer, FieldElem};
+use gfm::InconsistentError;
 use gfm::dense::{
     Matrix, Ple, SolveScratch, mul_add, mul_into, solve_lower_unit_assign, solve_upper_assign,
 };
@@ -435,9 +436,10 @@ fn inverse_round_trips() {
             let mut inv = Matrix::<Gf16>::zeros(n, n).unwrap();
             let result = ple.inverse_into(&mut inv);
             if rank < n {
+                let err = result.unwrap_err();
                 assert_eq!(
-                    result,
-                    Err(gfm::SolveError::Singular { rank, order: n }),
+                    (err.rank, err.order),
+                    (rank, n),
                     "Singular names rank and order at n={n}"
                 );
                 continue;
@@ -507,13 +509,8 @@ fn diagonal_inverse_is_the_elementwise_inverse() {
     let ple = Ple::decompose(a);
     assert_eq!(ple.rank(), n - 1);
     let mut inv = Matrix::<Gf16>::zeros(n, n).unwrap();
-    assert_eq!(
-        ple.inverse_into(&mut inv),
-        Err(gfm::SolveError::Singular {
-            rank: n - 1,
-            order: n
-        })
-    );
+    let err = ple.inverse_into(&mut inv).unwrap_err();
+    assert_eq!((err.rank, err.order), (n - 1, n));
 }
 
 #[test]
@@ -607,8 +604,8 @@ fn solve_undoes_multiple_column_swaps_in_reverse() {
 #[test]
 fn solve_reports_genuine_inconsistency() {
     // A with a dependent row, and b that breaks the dependence: the system
-    // is genuinely inconsistent, and the named row must be in the
-    // eliminated tail. State is preserved on the error path.
+    // is genuinely inconsistent, and the named row is an original row of A.
+    // State is preserved on the error path.
     let mut a = naive_with_rank::<Gf8B>(8, 6, 5, 0x1C00);
     for c in 0..6 {
         a[7][c] = a[0][c].add(a[1][c]);
@@ -621,9 +618,7 @@ fn solve_reports_genuine_inconsistency() {
     let err = ple
         .solve_into(&crate_matrix::<Gf8B>(&b), &mut x, &mut SolveScratch::new())
         .unwrap_err();
-    let gfm::SolveError::Inconsistent { row } = err else {
-        panic!("expected Inconsistent, got {err:?}");
-    };
+    let InconsistentError { row, .. } = err;
     // Genuinely inconsistent: the augmented matrix has higher rank.
     let augmented: Naive<Gf8B> = a
         .iter()
@@ -637,7 +632,7 @@ fn solve_reports_genuine_inconsistency() {
     let rank_a = oracle_ple::<Gf8B>(&a).rank;
     let rank_ab = oracle_ple::<Gf8B>(&augmented).rank;
     assert!(rank_ab > rank_a, "the system is genuinely inconsistent");
-    assert!(row >= rank_a, "named row is in the eliminated tail");
+    assert!(row < 8, "named row {row} is not an original row");
     assert_eq!(x, before, "state unchanged on Inconsistent");
 }
 
@@ -996,4 +991,20 @@ fn pivot_rows_and_column_profile_match_independent_oracles() {
     assert_eq!(ple.col_rank_profile(), &[0, 1]);
     let selected: Naive<Gf8B> = ple.pivot_rows().iter().map(|&row| a[row].clone()).collect();
     assert_eq!(oracle_ple::<Gf8B>(&selected).rank, 2);
+}
+
+#[test]
+fn inconsistent_row_maps_to_the_original_row() {
+    // The two pivots give row order [1, 2, 0]; the inverse would name row 1
+    // rather than the contradictory original row 0.
+    let a = Matrix::<Gf8B>::from_rows(3, 2, &[0, 0, 1, 0, 0, 1]).unwrap();
+    let b = Matrix::<Gf8B>::from_rows(3, 1, &[1, 0, 0]).unwrap();
+    let ple = Ple::decompose(a);
+    let mut out = Matrix::<Gf8B>::from_rows(2, 1, &[7, 9]).unwrap();
+    let err = ple
+        .solve_into(&b, &mut out, &mut SolveScratch::new())
+        .unwrap_err();
+    assert_eq!(err.row, 0);
+    assert_eq!(out.row(0), &[7]);
+    assert_eq!(out.row(1), &[9]);
 }

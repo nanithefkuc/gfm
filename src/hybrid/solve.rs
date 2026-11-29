@@ -22,7 +22,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{SparseEquation, SparseEquationSource};
-use crate::SolveError;
+use crate::InconsistentError;
 use crate::dense::{Matrix, Ple, SmallMatrix, SolveScratch};
 use crate::hybrid::colindex::ColumnIndex;
 use crate::hybrid::deferred::DeferredLog;
@@ -31,7 +31,8 @@ use crate::hybrid::sparse::{MergeScratch, NOT_FROZEN, Row};
 macro_rules! dispatch_small_solve {
     ($solver:expr, $order:expr; $($k:literal),+ $(,)?) => {
         match $order {
-            $($k => $solver.solve_small::<$k>(),)+
+            $($k => $solver.solve_small::<$k>()
+                .expect("independent dense basis is full rank"),)+
             _ => unreachable!("small-matrix order exceeds dispatch table"),
         }
     };
@@ -46,6 +47,21 @@ const RELEASE_LANES: usize = 64;
 const RELEASE_NOT_INACTIVE: u32 = u32::MAX;
 
 use fgf::{Elem, FieldBuffer, FieldElem, ops};
+
+/// Largest representable unknown count: columns are addressed as `u32`.
+const MAX_COLS: usize = u32::MAX as usize;
+
+/// Largest representable equation count: pushed row indices are `u32`.
+const MAX_EQUATIONS: usize = u32::MAX as usize;
+
+#[derive(Clone, Copy)]
+enum PushError {
+    EquationLimit,
+    SupportOrder,
+    SupportColumn(u32),
+    CoefficientCount { support: usize, coeffs: usize },
+    PayloadLength(usize),
+}
 
 /// `acc += factors`, lane by lane over the fixed release width.
 ///
@@ -78,7 +94,7 @@ pub struct SolveStats {
     /// Columns the constructor placed in the inactive set before
     /// scheduling; a subset of `inactivations`.
     pub initial_inactivations: usize,
-    /// Payload (symbol) row operations performed.
+    /// Payload row updates during sparse elimination and deferred replay.
     pub row_ops: usize,
     /// Rows that widened from binary to field-valued.
     pub widenings: usize,
@@ -145,14 +161,34 @@ impl<F: FieldBuffer> Solution<F> {
     /// The recovered symbol for column `col`, borrowed from the solution
     /// store. For an undetermined (free) column this is that column's entry
     /// of a schedule-dependent particular solution, not necessarily zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `col` is out of bounds.
     #[must_use]
+    #[track_caller]
     pub fn value(&self, col: usize) -> &[u8] {
+        assert!(
+            col < self.values.rows(),
+            "Solution::value: column {col} out of bounds for {} columns",
+            self.values.rows()
+        );
         self.values.row(col)
     }
 
     /// Whether `col` was determined.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `col` is out of bounds.
     #[must_use]
+    #[track_caller]
     pub fn is_determined(&self, col: usize) -> bool {
+        assert!(
+            col < self.determined.len(),
+            "Solution::is_determined: column {col} out of bounds for {} columns",
+            self.determined.len()
+        );
         self.determined[col]
     }
 }
@@ -168,6 +204,10 @@ impl<F: FieldBuffer> core::fmt::Debug for Solution<F> {
 
 /// A hybrid sparse→dense linear system over `cols` unknowns with a per-row
 /// payload of `sym_len` bytes.
+///
+/// Unknowns are limited to [`u32::MAX`] and pushed equations to [`u32::MAX`];
+/// both are addressed as `u32` internally. The dense block a solve assembles
+/// is bounded by the same matrix capacity as [`crate::dense::Matrix`].
 pub struct Hybrid<F: FieldBuffer> {
     cols: usize,
     sym_len: usize,
@@ -259,12 +299,18 @@ pub struct Hybrid<F: FieldBuffer> {
 impl<F: FieldBuffer> Hybrid<F> {
     /// A system over `cols` unknowns whose payloads are `sym_len` bytes each.
     ///
+    /// `cols` is limited to [`u32::MAX`] and the pushed equation count to
+    /// [`u32::MAX`]; both are addressed as `u32` internally.
+    ///
     /// # Panics
     ///
-    /// Panics unless `sym_len` is a multiple of `F::BYTES`.
+    /// Panics if `sym_len` is not a multiple of `F::BYTES`, `cols` exceeds
+    /// [`u32::MAX`], or the `cols × (sym_len / F::BYTES)` output geometry
+    /// cannot be represented.
     #[must_use]
+    #[track_caller]
     pub fn new(cols: usize, sym_len: usize) -> Self {
-        Self::with_initial_inactive(cols, sym_len, &[])
+        Self::build("Hybrid::new", cols, sym_len, &[])
     }
 
     /// A system whose columns in `initial_inactive` — sorted, distinct, in
@@ -276,28 +322,56 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// permanently-inactive constructions need — RFC 6330 §5.4.2.2 starts
     /// its decoder with the last P columns already in U.
     ///
+    /// `cols` is limited to [`u32::MAX`] and the pushed equation count to
+    /// [`u32::MAX`]; both are addressed as `u32` internally. The dense block
+    /// a solve may assemble is limited by the same matrix capacity as
+    /// [`crate::dense::Matrix`].
+    ///
     /// # Panics
     ///
-    /// Panics unless `sym_len` is a multiple of `F::BYTES` and
-    /// `initial_inactive` is sorted, distinct, and inside `0..cols`.
+    /// Panics under the same conditions as [`Self::new`], or if
+    /// `initial_inactive` is not sorted and distinct or contains a column
+    /// outside `0..cols`.
     #[must_use]
+    #[track_caller]
     pub fn with_initial_inactive(cols: usize, sym_len: usize, initial_inactive: &[u32]) -> Self {
+        Self::build(
+            "Hybrid::with_initial_inactive",
+            cols,
+            sym_len,
+            initial_inactive,
+        )
+    }
+
+    #[track_caller]
+    fn build(op: &'static str, cols: usize, sym_len: usize, initial_inactive: &[u32]) -> Self {
+        assert!(
+            cols <= MAX_COLS,
+            "{op}: column count {cols} exceeds maximum {MAX_COLS}"
+        );
         assert!(
             sym_len.is_multiple_of(F::BYTES),
-            "symbol length must be a whole number of field elements"
+            "{op}: symbol length {sym_len} is not a multiple of {}",
+            F::BYTES
+        );
+        let sym_cols = sym_len / F::BYTES;
+        assert!(
+            Matrix::<F>::geometry(cols, sym_cols).is_ok(),
+            "{op}: output matrix geometry ({cols} x {sym_cols}) exceeds capacity"
         );
         assert!(
             initial_inactive.windows(2).all(|pair| pair[0] < pair[1]),
-            "initial inactive columns must be sorted and distinct"
+            "{op}: initial inactive columns must be sorted and distinct"
         );
         assert!(
             initial_inactive.last().is_none_or(|&c| (c as usize) < cols),
-            "initial inactive column out of range"
+            "{op}: initial inactive column {} out of bounds for {cols} columns",
+            initial_inactive.last().copied().unwrap_or(0)
         );
         Self {
             cols,
             sym_len,
-            sym_cols: sym_len / F::BYTES,
+            sym_cols,
             deferred: Vec::new(),
             weight_bucket: Vec::new(),
             bucket_pos: Vec::new(),
@@ -366,24 +440,21 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// elsewhere it widens immediately, because packed rows cancel entries
     /// pairwise and `1 + 1` does not vanish outside characteristic two.
     ///
+    /// At most [`u32::MAX`] equations can be pushed. Payloads accept every
+    /// lane the field decoder accepts; see the module documentation for the
+    /// noncanonical-lane contract.
+    ///
     /// # Panics
     ///
-    /// Panics if `support` is not sorted/in range, or `rhs` is the wrong size.
+    /// Panics if the solver already holds [`u32::MAX`] equations, `support`
+    /// is not sorted, distinct, and in range, or `rhs` is the wrong size.
+    #[track_caller]
     pub fn push_binary_row(&mut self, support: &[u32], rhs: &[u8]) {
-        self.check_support(support);
-        assert_eq!(rhs.len(), self.sym_len, "payload length");
-        if <F::Characteristic as fgf::prime::PrimeIdentity>::CHARACTERISTIC == 2 {
-            self.rows.push(Row::binary(support.to_vec()));
-        } else {
-            self.rows.push(Row::field(
-                support.to_vec(),
-                vec![Elem::<F>::ONE; support.len()],
-            ));
-        }
-        self.rhs.extend_from_slice(rhs);
-        self.deferred.push(false);
-        self.index_layout_dirty = true;
-        self.analysis.valid = false;
+        self.push_equation(
+            "Hybrid::push_binary_row",
+            SparseEquation::Binary { support, rhs },
+            false,
+        );
     }
 
     /// Adds a field-valued equation with `coeffs` parallel to `support`.
@@ -392,11 +463,25 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// take part in scheduling; an equation left with no coefficient is
     /// `0 = rhs` and is checked for consistency like any dependent row.
     ///
+    /// At most [`u32::MAX`] equations can be pushed. Payloads accept every
+    /// lane the field decoder accepts; see the module documentation for the
+    /// noncanonical-lane contract.
+    ///
     /// # Panics
     ///
-    /// Panics if the shapes are wrong or `support` is not sorted/in range.
+    /// Panics under the same conditions as [`Self::push_binary_row`], or if
+    /// `coeffs` and `support` differ in length.
+    #[track_caller]
     pub fn push_field_row(&mut self, support: &[u32], coeffs: &[Elem<F>], rhs: &[u8]) {
-        self.push_field(support, coeffs, rhs, false);
+        self.push_equation(
+            "Hybrid::push_field_row",
+            SparseEquation::Field {
+                support,
+                coeffs,
+                rhs,
+            },
+            false,
+        );
     }
 
     /// Adds a field-valued equation that is **deferred**: excluded from
@@ -410,28 +495,108 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// pushing the same row through [`Self::push_field_row`]. Zero
     /// coefficients are dropped as there.
     ///
+    /// At most [`u32::MAX`] equations can be pushed. Payloads accept every
+    /// lane the field decoder accepts; see the module documentation for the
+    /// noncanonical-lane contract.
+    ///
     /// # Panics
     ///
     /// Panics under the same conditions as [`Self::push_field_row`].
+    #[track_caller]
     pub fn push_deferred_field_row(&mut self, support: &[u32], coeffs: &[Elem<F>], rhs: &[u8]) {
-        self.push_field(support, coeffs, rhs, true);
+        self.push_equation(
+            "Hybrid::push_deferred_field_row",
+            SparseEquation::Field {
+                support,
+                coeffs,
+                rhs,
+            },
+            true,
+        );
     }
 
-    fn push_field(&mut self, support: &[u32], coeffs: &[Elem<F>], rhs: &[u8], deferred: bool) {
-        self.check_support(support);
-        assert_eq!(support.len(), coeffs.len(), "coefficient count");
-        assert_eq!(rhs.len(), self.sym_len, "payload length");
-        let (cols, coeffs): (Vec<u32>, Vec<Elem<F>>) = support
-            .iter()
-            .zip(coeffs)
-            .filter(|(_, coeff)| !coeff.is_zero())
-            .map(|(&col, &coeff)| (col, coeff))
-            .unzip();
-        self.rows.push(Row::field(cols, coeffs));
+    #[track_caller]
+    fn push_equation(&mut self, op: &str, equation: SparseEquation<'_, F>, deferred: bool) {
+        if let Err(error) = self.try_push(equation, deferred) {
+            self.panic_push(op, error);
+        }
+    }
+
+    fn try_push(
+        &mut self,
+        equation: SparseEquation<'_, F>,
+        deferred: bool,
+    ) -> Result<(), PushError> {
+        if self.rows.len() >= MAX_EQUATIONS {
+            return Err(PushError::EquationLimit);
+        }
+        let (support, coeffs, rhs) = match equation {
+            SparseEquation::Binary { support, rhs } => (support, None, rhs),
+            SparseEquation::Field {
+                support,
+                coeffs,
+                rhs,
+            } => (support, Some(coeffs), rhs),
+        };
+        if !support.windows(2).all(|w| w[0] < w[1]) {
+            return Err(PushError::SupportOrder);
+        }
+        if let Some(&column) = support.last()
+            && column as usize >= self.cols
+        {
+            return Err(PushError::SupportColumn(column));
+        }
+        if let Some(coeffs) = coeffs
+            && support.len() != coeffs.len()
+        {
+            return Err(PushError::CoefficientCount {
+                support: support.len(),
+                coeffs: coeffs.len(),
+            });
+        }
+        if rhs.len() != self.sym_len {
+            return Err(PushError::PayloadLength(rhs.len()));
+        }
+        let row = if let Some(coeffs) = coeffs {
+            let (cols, coeffs) = support
+                .iter()
+                .zip(coeffs)
+                .filter(|(_, coeff)| !coeff.is_zero())
+                .map(|(&col, &coeff)| (col, coeff))
+                .unzip();
+            Row::field(cols, coeffs)
+        } else if <F::Characteristic as fgf::prime::PrimeIdentity>::CHARACTERISTIC == 2 {
+            Row::binary(support.to_vec())
+        } else {
+            Row::field(support.to_vec(), vec![Elem::<F>::ONE; support.len()])
+        };
+        self.rows.push(row);
         self.rhs.extend_from_slice(rhs);
         self.deferred.push(deferred);
         self.index_layout_dirty = true;
         self.analysis.valid = false;
+        Ok(())
+    }
+
+    #[cold]
+    #[track_caller]
+    fn panic_push(&self, op: &str, error: PushError) -> ! {
+        match error {
+            PushError::EquationLimit => panic!("{op}: equation count would exceed {MAX_EQUATIONS}"),
+            PushError::SupportOrder => panic!("{op}: support must be sorted and distinct"),
+            PushError::SupportColumn(column) => {
+                panic!(
+                    "{op}: support column {column} out of bounds for {} columns",
+                    self.cols
+                )
+            }
+            PushError::CoefficientCount { support, coeffs } => {
+                panic!("{op}: support has {support} entries, coefficients have {coeffs}")
+            }
+            PushError::PayloadLength(got) => {
+                panic!("{op}: payload has {got} bytes, expected {}", self.sym_len)
+            }
+        }
     }
 
     /// Replaces the payload of an already-pushed equation, leaving its
@@ -444,15 +609,30 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// Pushing a row invalidates the analysis and the next solve rebuilds
     /// it.
     ///
+    /// Payloads accept every lane the field decoder accepts; see the module
+    /// documentation for the noncanonical-lane contract.
+    ///
     /// # Panics
     ///
     /// Panics if `row` is out of range or `rhs` is not `sym_len` bytes.
+    #[track_caller]
     pub fn replace_rhs(&mut self, row: usize, rhs: &[u8]) {
-        assert!(row < self.rows.len(), "row out of range");
-        assert_eq!(rhs.len(), self.sym_len, "payload length");
+        assert!(
+            row < self.rows.len(),
+            "Hybrid::replace_rhs: row {row} out of bounds for {} equations",
+            self.rows.len()
+        );
+        assert_eq!(
+            rhs.len(),
+            self.sym_len,
+            "Hybrid::replace_rhs: payload has {} bytes, expected {}",
+            rhs.len(),
+            self.sym_len
+        );
         self.rhs[row * self.sym_len..(row + 1) * self.sym_len].copy_from_slice(rhs);
     }
-    /// Appends every equation exposed by `rows`, preserving source order.
+
+    /// Appends every equation exposed by `equations`, preserving source order.
     ///
     /// This is the dependency-direction seam for graph crates and codecs:
     /// they implement [`SparseEquationSource`] for their local equation
@@ -462,27 +642,26 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// # Panics
     ///
     /// Panics under the same conditions as [`Self::push_binary_row`] and
-    /// [`Self::push_field_row`].
+    /// [`Self::push_field_row`], without appending any equations in that case.
+    #[track_caller]
     pub fn extend_equations<R: SparseEquationSource<F> + ?Sized>(&mut self, equations: &R) {
-        equations.for_each_equation(&mut |equation| match equation {
-            SparseEquation::Binary { support, rhs } => self.push_binary_row(support, rhs),
-            SparseEquation::Field {
-                support,
-                coeffs,
-                rhs,
-            } => self.push_field_row(support, coeffs, rhs),
+        let (rows, bytes) = (self.rows.len(), self.rhs.len());
+        let (dirty, valid) = (self.index_layout_dirty, self.analysis.valid);
+        let mut result = Ok(());
+        equations.for_each_equation(&mut |equation| {
+            if result.is_ok() {
+                result = self.try_push(equation, false);
+            }
         });
-    }
-
-    fn check_support(&self, support: &[u32]) {
-        assert!(
-            support.windows(2).all(|w| w[0] < w[1]),
-            "support must be sorted and distinct"
-        );
-        assert!(
-            support.last().is_none_or(|&c| (c as usize) < self.cols),
-            "support column out of range"
-        );
+        if let Err(error) = result {
+            // Report at the caller, outside the source's callback.
+            self.rows.truncate(rows);
+            self.rhs.truncate(bytes);
+            self.deferred.truncate(rows);
+            self.index_layout_dirty = dirty;
+            self.analysis.valid = valid;
+            self.panic_push("Hybrid::extend_equations", error);
+        }
     }
 
     /// Solves the system, matching a full dense [`Ple`] on rank,
@@ -491,16 +670,17 @@ impl<F: FieldBuffer> Hybrid<F> {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Inconsistent`] if the system has no solution.
+    /// [`InconsistentError`] if the system has no solution.
     ///
     /// # Panics
     ///
-    /// Panics if the requested output geometry overflows `usize`.
-    pub fn solve(&mut self) -> Result<Solution<F>, SolveError> {
-        let mut values =
-            Matrix::<F>::zeros(self.cols, self.sym_cols).expect("validated hybrid output geometry");
+    /// Panics if a dense work matrix exceeds matrix capacity.
+    #[track_caller]
+    pub fn solve(&mut self) -> Result<Solution<F>, InconsistentError> {
+        let mut values = Matrix::<F>::zeros(self.cols, self.sym_cols)
+            .expect("Hybrid::solve: output matrix geometry is validated");
         let mut determined = vec![false; self.cols];
-        let stats = self.run_into(true, false, &mut values, &mut determined)?;
+        let stats = self.run_into("Hybrid::solve", true, false, &mut values, &mut determined)?;
         Ok(Solution {
             values,
             determined,
@@ -517,19 +697,25 @@ impl<F: FieldBuffer> Hybrid<F> {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Inconsistent`] if the system has no solution. `values`
-    /// and `determined` may have been overwritten and hold no valid solution.
+    /// [`InconsistentError`] if the system has no solution. `row` indexes a
+    /// pushed equation that contradicts the basis; which inconsistent
+    /// equation is reported is unspecified. `values` and `determined` may
+    /// have been overwritten and hold no valid solution.
     ///
     /// # Panics
     ///
-    /// Panics unless `values` is `cols × (sym_len / F::BYTES)` and
-    /// `determined.len() == cols`.
+    /// Panics if `values` is not `cols × (sym_len / F::BYTES)`,
+    /// `determined.len() != cols`, or a dense work matrix exceeds matrix
+    /// capacity. In those cases, neither output is written.
+    #[track_caller]
     pub fn solve_into(
         &mut self,
         values: &mut Matrix<F>,
         determined: &mut [bool],
-    ) -> Result<usize, SolveError> {
-        Ok(self.run_into(true, false, values, determined)?.rank)
+    ) -> Result<usize, InconsistentError> {
+        Ok(self
+            .run_into("Hybrid::solve_into", true, false, values, determined)?
+            .rank)
     }
 
     /// Solves reusing the analysis of the previous solve: the schedule, the
@@ -545,17 +731,22 @@ impl<F: FieldBuffer> Hybrid<F> {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Inconsistent`] if the system has no solution.
+    /// [`InconsistentError`] if the system has no solution. `row` indexes a
+    /// pushed equation that contradicts the basis; which inconsistent
+    /// equation is reported is unspecified.
     ///
     /// # Panics
     ///
     /// Panics under the same conditions as [`Self::solve_into`].
+    #[track_caller]
     pub fn resolve_into(
         &mut self,
         values: &mut Matrix<F>,
         determined: &mut [bool],
-    ) -> Result<usize, SolveError> {
-        Ok(self.run_into(true, true, values, determined)?.rank)
+    ) -> Result<usize, InconsistentError> {
+        Ok(self
+            .run_into("Hybrid::resolve_into", true, true, values, determined)?
+            .rank)
     }
 
     /// Solves and reports the schedule/op counters. `defer` selects the
@@ -563,20 +754,27 @@ impl<F: FieldBuffer> Hybrid<F> {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Inconsistent`] if the system has no solution.
+    /// [`InconsistentError`] if the system has no solution.
     ///
     /// # Panics
     ///
-    /// Panics if the requested output geometry overflows `usize`.
+    /// Panics under the same conditions as [`Self::solve`].
     #[allow(dead_code)] // Reached through the `internals` facade.
+    #[track_caller]
     pub(crate) fn solve_reported(
         &mut self,
         defer: bool,
-    ) -> Result<(Solution<F>, SolveStats), SolveError> {
-        let mut values =
-            Matrix::<F>::zeros(self.cols, self.sym_cols).expect("validated hybrid output geometry");
+    ) -> Result<(Solution<F>, SolveStats), InconsistentError> {
+        let mut values = Matrix::<F>::zeros(self.cols, self.sym_cols)
+            .expect("Hybrid::solve_reported: output matrix geometry is validated");
         let mut determined = vec![false; self.cols];
-        let stats = self.run_into(defer, false, &mut values, &mut determined)?;
+        let stats = self.run_into(
+            "Hybrid::solve_reported",
+            defer,
+            false,
+            &mut values,
+            &mut determined,
+        )?;
         Ok((
             Solution {
                 values,
@@ -591,19 +789,26 @@ impl<F: FieldBuffer> Hybrid<F> {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Inconsistent`] if the system has no solution.
+    /// [`InconsistentError`] if the system has no solution.
     ///
     /// # Panics
     ///
     /// Panics under the same conditions as [`Self::solve_into`].
     #[allow(dead_code)] // Reached through the `internals` facade.
+    #[track_caller]
     pub(crate) fn solve_into_reported(
         &mut self,
         defer: bool,
         values: &mut Matrix<F>,
         determined: &mut [bool],
-    ) -> Result<SolveStats, SolveError> {
-        self.run_into(defer, false, values, determined)
+    ) -> Result<SolveStats, InconsistentError> {
+        self.run_into(
+            "Hybrid::solve_into_reported",
+            defer,
+            false,
+            values,
+            determined,
+        )
     }
 
     fn prepare_work(&mut self) {
@@ -708,7 +913,7 @@ impl<F: FieldBuffer> Hybrid<F> {
             .map(|row| row.cols.len() + 2)
             .max()
             .unwrap_or(2)
-            .min(self.cols + 2);
+            .min(self.cols.saturating_add(2));
         for bucket in &mut self.weight_bucket {
             bucket.clear();
         }
@@ -828,12 +1033,21 @@ impl<F: FieldBuffer> Hybrid<F> {
         crate::row_ops::mul_add::<F>(dst_s, factor, src_s);
     }
 
-    fn prepare_ple(slot: &mut Option<Ple<F>>, rows: usize, cols: usize) -> &mut Ple<F> {
+    #[track_caller]
+    fn prepare_ple<'a>(
+        op: &str,
+        slot: &'a mut Option<Ple<F>>,
+        rows: usize,
+        cols: usize,
+    ) -> &'a mut Ple<F> {
         let wrong_geometry = slot
             .as_ref()
             .is_none_or(|ple| ple.rows() != rows || ple.cols() != cols);
         if wrong_geometry {
-            let matrix = Matrix::<F>::zeros(rows, cols).expect("validated hybrid dense geometry");
+            let matrix = match Matrix::<F>::zeros(rows, cols) {
+                Ok(matrix) => matrix,
+                Err(error) => panic!("{op}: dense coefficient block: {error}"),
+            };
             *slot = Some(Ple::decompose(matrix));
         }
         slot.as_mut().expect("initialized above")
@@ -844,7 +1058,10 @@ impl<F: FieldBuffer> Hybrid<F> {
             .as_ref()
             .is_none_or(|matrix| matrix.rows() != rows || matrix.cols() != cols);
         if wrong_geometry {
-            *slot = Some(Matrix::<F>::zeros(rows, cols).expect("validated hybrid dense geometry"));
+            *slot = Some(
+                Matrix::<F>::zeros(rows, cols)
+                    .expect("workspace geometry is bounded by validated geometry"),
+            );
         }
         let matrix = slot.as_mut().expect("initialized above");
         for row in 0..rows {
@@ -852,7 +1069,7 @@ impl<F: FieldBuffer> Hybrid<F> {
         }
         matrix
     }
-    fn solve_small<const K: usize>(&mut self) -> Result<(), SolveError> {
+    fn solve_small<const K: usize>(&mut self) -> Result<(), crate::SingularError> {
         debug_assert_eq!(self.inactive.len(), K);
         debug_assert_eq!(self.basis_rows.len(), K);
         let mut coefficients = SmallMatrix::<F, K>::zeros();
@@ -874,17 +1091,35 @@ impl<F: FieldBuffer> Hybrid<F> {
 
     /// Solves, reusing the cached coefficient analysis when the pushed
     /// equations have not changed since the last solve.
+    #[track_caller]
     fn run_into(
         &mut self,
+        op: &'static str,
         defer: bool,
         reuse: bool,
         values: &mut Matrix<F>,
         determined: &mut [bool],
-    ) -> Result<SolveStats, SolveError> {
+    ) -> Result<SolveStats, InconsistentError> {
         let n = self.cols;
-        assert_eq!(values.rows(), n, "solution row count");
-        assert_eq!(values.cols(), self.sym_cols, "solution column count");
-        assert_eq!(determined.len(), n, "determinedness length");
+        assert_eq!(
+            values.rows(),
+            n,
+            "{op}: solution has {} rows, expected {n}",
+            values.rows()
+        );
+        assert_eq!(
+            values.cols(),
+            self.sym_cols,
+            "{op}: solution has {} columns, expected {}",
+            values.cols(),
+            self.sym_cols
+        );
+        assert_eq!(
+            determined.len(),
+            n,
+            "{op}: determinedness has {} entries, expected {n}",
+            determined.len()
+        );
         // The schedule, the reduced coefficients, the pivot list, the dense
         // factorization, and the recorded payload operations are all
         // functions of the pushed equations' *coefficients*. A solve after
@@ -892,14 +1127,16 @@ impl<F: FieldBuffer> Hybrid<F> {
         // recomputing them; a pushed row invalidates the lot.
         let fresh = !(reuse && self.analysis.valid && defer);
         if fresh {
-            self.analyze(defer);
+            self.analysis.valid = false;
+            self.analyze(op, defer);
             self.analysis.valid = defer;
         }
         self.apply(defer, !fresh, values, determined)
     }
 
     #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
-    fn analyze(&mut self, defer: bool) {
+    #[track_caller]
+    fn analyze(&mut self, op: &str, defer: bool) {
         let (n, m) = (self.cols, self.rows.len());
         self.prepare_work();
         let mut stats = SolveStats::default();
@@ -1128,7 +1365,7 @@ impl<F: FieldBuffer> Hybrid<F> {
         // exact independent subset whose payloads the dense solve needs.
         let g = self.inactive.len();
         {
-            let rank_ple = Self::prepare_ple(&mut self.rank_ple, self.residual.len(), g);
+            let rank_ple = Self::prepare_ple(op, &mut self.rank_ple, self.residual.len(), g);
             rank_ple.redecompose(|matrix| {
                 for (i, &row) in self.residual.iter().enumerate() {
                     for (j, &column) in self.inactive.iter().enumerate() {
@@ -1142,6 +1379,15 @@ impl<F: FieldBuffer> Hybrid<F> {
             });
         }
         let dense_rank = self.rank_ple.as_ref().expect("prepared").rank();
+        // The dependency lift can be wider than the residual block is tall.
+        // Check it before applying payloads to caller-owned outputs. It also
+        // bounds the inactive kernel, which has the same width and fewer rows.
+        let free = g - dense_rank;
+        if free != 0
+            && let Err(error) = Matrix::<F>::geometry(n, free)
+        {
+            panic!("{op}: dense dependency matrix: {error}");
+        }
         self.basis_rows.extend(
             self.rank_ple
                 .as_ref()
@@ -1170,7 +1416,7 @@ impl<F: FieldBuffer> Hybrid<F> {
         // narrower matrix.
         let reuse_rank = dense_rank == self.residual.len();
         if !use_small && !reuse_rank {
-            let solve_ple = Self::prepare_ple(&mut self.solve_ple, self.basis_rows.len(), g);
+            let solve_ple = Self::prepare_ple(op, &mut self.solve_ple, self.basis_rows.len(), g);
             solve_ple.redecompose(|matrix| {
                 for (i, &row) in self.basis_rows.iter().enumerate() {
                     for (j, &column) in self.inactive.iter().enumerate() {
@@ -1200,7 +1446,7 @@ impl<F: FieldBuffer> Hybrid<F> {
         replayed: bool,
         values: &mut Matrix<F>,
         determined: &mut [bool],
-    ) -> Result<SolveStats, SolveError> {
+    ) -> Result<SolveStats, InconsistentError> {
         let (n, g) = (self.cols, self.inactive.len());
         let dense_rank = self.analysis.dense_rank;
         let (use_small, reuse_rank) = (self.analysis.use_small, self.analysis.reuse_rank);
@@ -1249,7 +1495,7 @@ impl<F: FieldBuffer> Hybrid<F> {
                 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
                 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
                 62, 63, 64
-            )?;
+            );
         } else {
             let dense_ple = if reuse_rank {
                 self.rank_ple.as_ref()
@@ -1257,11 +1503,13 @@ impl<F: FieldBuffer> Hybrid<F> {
                 self.solve_ple.as_ref()
             }
             .expect("prepared");
-            dense_ple.solve_into(
-                self.dense_rhs.as_ref().expect("prepared"),
-                self.x_inactive.as_mut().expect("prepared"),
-                &mut self.solve_scratch,
-            )?;
+            dense_ple
+                .solve_into(
+                    self.dense_rhs.as_ref().expect("prepared"),
+                    self.x_inactive.as_mut().expect("prepared"),
+                    &mut self.solve_scratch,
+                )
+                .expect("independent dense basis is consistent");
         }
 
         let x_inactive = self.x_inactive.as_ref().expect("prepared");
@@ -1278,20 +1526,27 @@ impl<F: FieldBuffer> Hybrid<F> {
         let mut frozen_src = core::mem::take(&mut self.frozen_src);
         frozen_src.clear();
         frozen_src.reserve(self.frozen_slot.len());
+        let mut offsets_fit = true;
         for &slot in &self.frozen_slot {
-            frozen_src.push(
-                u32::try_from(x_inactive.row_offset(slot as usize))
-                    .expect("dense-block region offset within 4 GiB"),
-            );
+            if let Ok(offset) = u32::try_from(x_inactive.row_offset(slot as usize)) {
+                frozen_src.push(offset);
+            } else {
+                offsets_fit = false;
+                break;
+            }
         }
         self.frozen_src = frozen_src;
+        // Offsets beyond `u32` are a representation limit, not an error: the
+        // fallback reads the same inactive rows through `values` directly.
+        let frozen_src = offsets_fit.then_some(&self.frozen_src[..]);
 
         // The gather folds the packed rows' frozen supports — every
         // coefficient one, so the fold is a raw XOR with the destination
         // row held in vector registers across the whole support. The
         // ordinal scratch is a persistent field: a solve allocates nothing
         // once its first pivots have sized it.
-        let dense_region = self.x_inactive.as_ref().expect("prepared").region();
+        let dense_region = x_inactive.region();
+        let mut gather = core::mem::take(&mut self.gather_scratch);
         for &(row, pivot_col, pivot_inv) in self.pivots.iter().rev() {
             values
                 .row_mut(pivot_col as usize)
@@ -1304,23 +1559,15 @@ impl<F: FieldBuffer> Hybrid<F> {
                 // final. Reading them there instead of back through `values`
                 // costs one table lookup per entry and needs no aliasing
                 // split: the two matrices are disjoint.
-                let offsets = &self.frozen_src;
-                let dst = values.row_mut(pivot_col as usize);
-                let mut gather = core::mem::take(&mut self.gather_scratch);
-                gather.clear();
-                work_row.for_each_frozen_ordinal(|ordinal| {
-                    gather.push(offsets[ordinal]);
-                });
-                ops::add_gather_offsets::<F>(dst, &gather, dense_region);
-                self.gather_scratch = gather;
-                for &column in &work_row.cols {
-                    if column != pivot_col {
-                        // Packed rows exist only in characteristic two, where
-                        // subtraction is the addition this kernel performs.
-                        let (dst, src) = values.two_live_rows(pivot_col as usize, column as usize);
-                        ops::add_assign::<F>(dst, src);
-                    }
-                }
+                Self::back_substitute_packed_row(
+                    values,
+                    pivot_col,
+                    work_row,
+                    &self.frozen_cols,
+                    frozen_src,
+                    &mut gather,
+                    dense_region,
+                );
             } else {
                 let frozen_cols = &self.frozen_cols;
                 work_row.for_each_entry(frozen_cols, |column, coefficient| {
@@ -1335,6 +1582,7 @@ impl<F: FieldBuffer> Hybrid<F> {
                 ops::mul_assign::<F>(values.row_mut(pivot_col as usize), pivot_inv);
             }
         }
+        self.gather_scratch = gather;
 
         // A column is determined exactly when every vector in the full right
         // kernel is zero there. Lift the inactive block's kernel through the
@@ -1425,7 +1673,7 @@ impl<F: FieldBuffer> Hybrid<F> {
                 });
                 let expected = &self.work_rhs[row * self.sym_len..(row + 1) * self.sym_len];
                 if !ops::is_equal::<F>(&self.verify_rhs, expected) {
-                    return Err(SolveError::Inconsistent { row });
+                    return Err(InconsistentError { row });
                 }
                 continue;
             }
@@ -1445,7 +1693,7 @@ impl<F: FieldBuffer> Hybrid<F> {
             }
             let expected = &self.rhs[row * self.sym_len..(row + 1) * self.sym_len];
             if !ops::is_equal::<F>(&self.verify_rhs, expected) {
-                return Err(SolveError::Inconsistent { row });
+                return Err(InconsistentError { row });
             }
         }
 
@@ -1459,6 +1707,44 @@ impl<F: FieldBuffer> Hybrid<F> {
         }
         stats.rank = self.pivots.len() + dense_rank;
         Ok(stats)
+    }
+
+    /// Substitutes the frozen support of one packed pivot row into its
+    /// already-copied payload row.
+    ///
+    /// `frozen_src` names the dense-block byte offset of every frozen
+    /// ordinal, letting the fold run as one gather kernel. When those offsets
+    /// cannot be represented as `u32`, the same rows are read through
+    /// `values` directly; both paths compute byte-identical results.
+    fn back_substitute_packed_row(
+        values: &mut Matrix<F>,
+        pivot_col: u32,
+        work_row: &Row<F>,
+        frozen_cols: &[u32],
+        frozen_src: Option<&[u32]>,
+        gather: &mut Vec<u32>,
+        dense_region: &[u8],
+    ) {
+        if let Some(offsets) = frozen_src {
+            gather.clear();
+            work_row.for_each_frozen_ordinal(|ordinal| gather.push(offsets[ordinal]));
+            let dst = values.row_mut(pivot_col as usize);
+            ops::add_gather_offsets::<F>(dst, gather.as_slice(), dense_region);
+        } else {
+            work_row.for_each_frozen_ordinal(|ordinal| {
+                let column = frozen_cols[ordinal] as usize;
+                let (dst, src) = values.two_live_rows(pivot_col as usize, column);
+                ops::add_assign::<F>(dst, src);
+            });
+        }
+        for &column in &work_row.cols {
+            if column != pivot_col {
+                // Packed rows exist only in characteristic two, where
+                // subtraction is the addition this kernel performs.
+                let (dst, src) = values.two_live_rows(pivot_col as usize, column as usize);
+                ops::add_assign::<F>(dst, src);
+            }
+        }
     }
 
     /// Freezes the just-inactivated columns (`self.inactivated_cols`): each
@@ -1771,5 +2057,58 @@ impl<F: FieldBuffer> core::fmt::Debug for Hybrid<F> {
             .field("rows", &self.rows.len())
             .field("sym_len", &self.sym_len)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::{Hybrid, Row};
+    use crate::dense::Matrix;
+    use fgf::FiniteField;
+    use fgf::binary::{AES, Polynomial};
+
+    type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
+
+    #[test]
+    fn packed_back_substitution_matches_the_offset_fallback() {
+        let payload = [0x5Au8];
+        let inactive = [[0x11u8], [0x22]];
+        let mut from_offsets = Matrix::<Gf8>::zeros(4, 1).unwrap();
+        from_offsets.row_mut(0).copy_from_slice(&payload);
+        for (row, value) in inactive.iter().enumerate() {
+            from_offsets.row_mut(row + 2).copy_from_slice(value);
+        }
+        let mut from_values = from_offsets.clone();
+
+        let dense = Matrix::<Gf8>::from_rows(2, 1, &[inactive[0][0], inactive[1][0]]).unwrap();
+        let offsets = [dense.row_offset(0) as u32, dense.row_offset(1) as u32];
+        let work_row = Row::<Gf8>::binary(vec![0]);
+        let mut work_row = work_row;
+        work_row.frozen.push(0b11);
+
+        let mut gather = Vec::new();
+        Hybrid::<Gf8>::back_substitute_packed_row(
+            &mut from_offsets,
+            0,
+            &work_row,
+            &[2, 3],
+            Some(&offsets),
+            &mut gather,
+            dense.region(),
+        );
+        Hybrid::<Gf8>::back_substitute_packed_row(
+            &mut from_values,
+            0,
+            &work_row,
+            &[2, 3],
+            None,
+            &mut gather,
+            dense.region(),
+        );
+        assert_eq!(from_offsets.row(0), from_values.row(0));
+        assert_eq!(from_values.row(0), &[0x69]);
     }
 }

@@ -19,11 +19,37 @@ All notable changes to this project are documented here. The format follows
   `solve_lower_unit_assign`, and `solve_upper_assign` from `gfm::dense`;
   `BitMatrix` from `gfm::bits`; `Hybrid`, `Solution`, `SparseEquation`, and
   `SparseEquationSource` from `gfm::hybrid`; and `Echelon`, `EchelonMode`,
-  `Innovation`, and `RetainedRow` from `gfm::incremental`. `GeometryError` and
-  `SolveError` stay at the crate root, and `SolveStats` moves behind
-  `internals`. Update imports, then remove any `gfm::` prefix that previously
-  named a root re-export.
+  `Innovation`, and `RetainedRow` from `gfm::incremental`. The error types
+  stay at the crate root, and `SolveStats` moves behind `internals`. Update
+  imports, then remove any `gfm::` prefix that named a removed root re-export.
   [#21](https://github.com/nanithefkuc/gfm/issues/21).
+- **Breaking:** `GeometryError` and `SolveError` are replaced by one struct per
+  failure condition at the crate root: `CapacityError { rows, cols }`,
+  `InconsistentError { row }`, and `SingularError { rank, order }`.
+  `Matrix::from_rows` and `BitMatrix::from_rows` panic on a byte length that
+  does not match the declared shape instead of returning `Ragged`/`Shape`;
+  `Matrix::apply_row_perm` and `apply_row_perm_inv` (and their bit-matrix
+  counterparts) panic on a length mismatch instead of returning `Shape` and
+  are otherwise infallible. `Ple::solve_into` and `Hybrid::{solve, solve_into,
+  resolve_into}` return `InconsistentError`; `Ple::inverse_into` and
+  `SmallMatrix::solve_into` return `SingularError`. Migrate matches on the old
+  variants to the corresponding fields, pass byte-exact `from_rows` input, and
+  drop `?`/`unwrap` on row-permutation application.
+  [#22](https://github.com/nanithefkuc/gfm/issues/22).
+- **Breaking:** `Echelon::absorb_unit` on a column that already carries a pivot
+  now reduces the unit row as a general equation, returning `Dependent`,
+  `Inconsistent`, or a new `Innovative` pivot instead of panicking. Callers
+  that relied on the panic to reject a repeated systematic packet must inspect
+  the returned `Innovation`.
+  [#18](https://github.com/nanithefkuc/gfm/issues/18).
+- **Breaking:** `Hybrid` names its representable limits: at most `u32::MAX`
+  columns and `u32::MAX` pushed equations. `Hybrid::new` and
+  `Hybrid::with_initial_inactive` panic with the operation name when the
+  column count, payload width, inactive set, or output geometry cannot be
+  represented, and a solve panics naming any unrepresentable dense work
+  matrix before writing the outputs. Inactive-block offsets beyond `u32`
+  fall back to direct row reads instead of panicking.
+  [#19](https://github.com/nanithefkuc/gfm/issues/19).
 - **Breaking:** the `backend` module and its `Backend` and `backend_for`
   re-exports are removed; the stable API exposes no backend query. Call
   `fgf::backend_for::<F>()` and name `fgf::Backend` directly. The public
@@ -88,10 +114,30 @@ All notable changes to this project are documented here. The format follows
   [#14](https://github.com/nanithefkuc/gfm/issues/14).
 - The `parallel` row dispatcher no longer panics for lanes wider than eight
   bytes. [#15](https://github.com/nanithefkuc/gfm/issues/15).
-- `SmallMatrix::solve_into` reports the matrix rank in `SolveError::Singular`
+- `SmallMatrix::solve_into` reports the matrix rank in `SingularError`
   for every field width. [#16](https://github.com/nanithefkuc/gfm/issues/16).
 - `Echelon::is_pivot` and `recovered_value` panic on a column outside the
   accumulator instead of answering for a wrapped column.
+  [#18](https://github.com/nanithefkuc/gfm/issues/18).
+- Dense and bit `Ple::solve_into` report the original input row in
+  `InconsistentError::row` instead of its position after elimination.
+  `Hybrid` continues to report the original push index. Which contradictory
+  equation is reported remains unspecified.
+  [#22](https://github.com/nanithefkuc/gfm/issues/22).
+- `SmallMatrix::solve_into` tests a one-byte pivot's decoded value, so a
+  noncanonical encoding of zero is not mistaken for a nonzero pivot.
+  [#22](https://github.com/nanithefkuc/gfm/issues/22).
+- `solve_upper_assign` checks every diagonal entry before writing the
+  right-hand side, so a singular triangle leaves the destination unchanged.
+  [#22](https://github.com/nanithefkuc/gfm/issues/22).
+- `Hybrid::extend_equations` names itself on malformed input and does not
+  retain a partial batch. [#22](https://github.com/nanithefkuc/gfm/issues/22).
+- `Hybrid`'s column index addresses arena offsets and lengths as `usize`, so a
+  support that grows past `u32::MAX` arena positions no longer wraps.
+  [#19](https://github.com/nanithefkuc/gfm/issues/19).
+- `Echelon::newly_recovered_columns` and `newly_recovered` document
+  `absorb_unit` as a clearing call, and the packed-packet methods point at the
+  noncanonical-lane contract.
   [#18](https://github.com/nanithefkuc/gfm/issues/18).
 
 ## [1.0.2] - 2026-11-27

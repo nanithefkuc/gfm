@@ -6,9 +6,9 @@
 
 use fgf::ops::bits;
 
-use crate::SolveError;
 use crate::bits::BitMatrix;
 use crate::bits::ple::Ple;
+use crate::{InconsistentError, SingularError};
 
 /// Reusable workspace for [`Ple::solve_into`].
 ///
@@ -62,8 +62,15 @@ impl Ple {
     ///
     /// Panics if the decomposed matrix is not square.
     #[must_use]
+    #[track_caller]
     pub fn det(&self) -> bool {
-        assert_eq!(self.rows(), self.cols(), "det requires a square matrix");
+        assert_eq!(
+            self.rows(),
+            self.cols(),
+            "bits::Ple::det: matrix is {}x{}, not square",
+            self.rows(),
+            self.cols()
+        );
         self.rank() == self.rows()
     }
 
@@ -77,11 +84,16 @@ impl Ple {
     /// # Panics
     ///
     /// Panics unless `out` is `m × n`.
+    #[track_caller]
     pub fn rref_into(&self, out: &mut BitMatrix) {
         assert_eq!(
             (out.rows(), out.cols()),
             (self.rows(), self.cols()),
-            "rref output shape mismatch"
+            "bits::Ple::rref_into: output is {}x{}, expected {}x{}",
+            out.rows(),
+            out.cols(),
+            self.rows(),
+            self.cols()
         );
         let (rows, rank) = (self.rows(), self.rank());
         for row in 0..rows {
@@ -119,12 +131,17 @@ impl Ple {
     /// # Panics
     ///
     /// Panics unless `out` is `n × (n - rank)`.
+    #[track_caller]
     pub fn right_kernel_into(&self, out: &mut BitMatrix) {
         let (cols, rank) = (self.cols(), self.rank());
         assert_eq!(
             (out.rows(), out.cols()),
             (cols, cols - rank),
-            "kernel output shape mismatch"
+            "bits::Ple::right_kernel_into: output is {}x{}, expected {}x{}",
+            out.rows(),
+            out.cols(),
+            cols,
+            cols - rank
         );
         let lu = self.lu_matrix();
         for row in 0..cols {
@@ -146,8 +163,7 @@ impl Ple {
             out.set(free, col, true);
         }
         // x = Q·z: un-permute the solution entries.
-        out.apply_row_perm_inv(self.q_perm())
-            .expect("row count matches by construction");
+        out.apply_row_perm_inv(self.q_perm());
     }
 
     /// Solves `A·x = b` for `b` (`m × s`), writing `x` (`n × s`).
@@ -157,31 +173,48 @@ impl Ple {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Inconsistent`] if the system is inconsistent, naming the
-    /// first row of the eliminated system that is zero on the left and
-    /// nonzero on the right; `out` is left untouched in that case.
+    /// [`InconsistentError`] if the system has no solution. `row` indexes an
+    /// original row of `A` that contradicts the equations the solver kept as
+    /// its basis; which inconsistent row is reported is unspecified. `out`
+    /// is left untouched in that case.
     ///
     /// # Panics
     ///
     /// Panics unless `rhs` is `m × s` and `out` is `n × s` for some `s`.
+    #[track_caller]
     pub fn solve_into(
         &self,
         rhs: &BitMatrix,
         out: &mut BitMatrix,
         scratch: &mut SolveScratch,
-    ) -> Result<(), SolveError> {
+    ) -> Result<(), InconsistentError> {
         let (rows, cols, rank) = (self.rows(), self.cols(), self.rank());
-        assert_eq!(rhs.rows(), rows, "right-hand side row mismatch");
-        assert_eq!(out.rows(), cols, "solution row mismatch");
-        assert_eq!(rhs.cols(), out.cols(), "solution column mismatch");
+        assert_eq!(
+            rhs.rows(),
+            rows,
+            "bits::Ple::solve_into: right-hand side has {} rows, expected {rows}",
+            rhs.rows()
+        );
+        assert_eq!(
+            out.rows(),
+            cols,
+            "bits::Ple::solve_into: solution has {} rows, expected {cols}",
+            out.rows()
+        );
+        assert_eq!(
+            rhs.cols(),
+            out.cols(),
+            "bits::Ple::solve_into: right-hand side has {} columns, solution has {}",
+            rhs.cols(),
+            out.cols()
+        );
         let nrhs = rhs.cols();
         let lu = self.lu_matrix();
         let ws = scratch.ensure(rows, nrhs);
         for row in 0..rows {
             ws.copy_row_from(row, rhs, row);
         }
-        ws.apply_row_perm(self.p_perm())
-            .expect("row count matches by construction");
+        ws.apply_row_perm(self.p_perm());
         // Forward substitution through the unit triangle L: b̂ = L⁻¹(P·b).
         for row in 0..rows {
             let top = row.min(rank);
@@ -195,7 +228,9 @@ impl Ple {
         // Consistency: the eliminated tail rows must vanish on the right.
         for row in rank..rows {
             if !ws.row_is_zero(row) {
-                return Err(SolveError::Inconsistent { row });
+                return Err(InconsistentError {
+                    row: self.p_perm().image_at(row),
+                });
             }
         }
         // Back substitution through U into the permuted solution order.
@@ -212,8 +247,7 @@ impl Ple {
             }
             // Pivot is one; no scaling.
         }
-        out.apply_row_perm_inv(self.q_perm())
-            .expect("row count matches by construction");
+        out.apply_row_perm_inv(self.q_perm());
         Ok(())
     }
 
@@ -221,23 +255,32 @@ impl Ple {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Singular`] with the found rank and the order if the
-    /// matrix is rank-deficient; `out` is left untouched in that case.
+    /// [`SingularError`] with the found rank and the order if the matrix is
+    /// rank-deficient; `out` is left untouched in that case.
     ///
     /// # Panics
     ///
     /// Panics unless the decomposed matrix and `out` are square of order `n`.
-    pub fn inverse_into(&self, out: &mut BitMatrix) -> Result<(), SolveError> {
-        assert_eq!(self.rows(), self.cols(), "inverse requires a square matrix");
+    #[track_caller]
+    pub fn inverse_into(&self, out: &mut BitMatrix) -> Result<(), SingularError> {
+        assert_eq!(
+            self.rows(),
+            self.cols(),
+            "bits::Ple::inverse_into: matrix is {}x{}, not square",
+            self.rows(),
+            self.cols()
+        );
         let order = self.rows();
         assert_eq!(
             (out.rows(), out.cols()),
             (order, order),
-            "inverse output shape mismatch"
+            "bits::Ple::inverse_into: output is {}x{}, expected {order}x{order}",
+            out.rows(),
+            out.cols()
         );
         let rank = self.rank();
         if rank < order {
-            return Err(SolveError::Singular { rank, order });
+            return Err(SingularError { rank, order });
         }
         let lu = self.lu_matrix();
         // out := I, then X = Q·U⁻¹·L⁻¹·P applied in place.
@@ -245,8 +288,7 @@ impl Ple {
             out.zero_row(row);
             out.set(row, row, true);
         }
-        out.apply_row_perm(self.p_perm())
-            .expect("row count matches by construction");
+        out.apply_row_perm(self.p_perm());
         for row in 0..order {
             for src in 0..row {
                 if lu.get(row, src) {
@@ -264,8 +306,7 @@ impl Ple {
             }
             // Pivot is one; no scaling.
         }
-        out.apply_row_perm_inv(self.q_perm())
-            .expect("row count matches by construction");
+        out.apply_row_perm_inv(self.q_perm());
         Ok(())
     }
 }

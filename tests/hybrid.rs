@@ -14,7 +14,7 @@ mod common;
 use common::draw;
 use common::{Gf8B, Gf16};
 use fgf::{Elem, FieldBuffer, FieldElem};
-use gfm::SolveError;
+use gfm::InconsistentError;
 use gfm::dense::{Matrix, Ple, SolveScratch};
 use gfm::hybrid::{Hybrid, SparseEquation, SparseEquationSource};
 use gfm::internals::HybridInternals;
@@ -212,8 +212,7 @@ fn ple_reference<F: FieldBuffer>(sys: &System<F>) -> (usize, bool, Option<Matrix
     let mut out = Matrix::<F>::zeros(sys.n, sys.sym).unwrap();
     match ple.solve_into(&b, &mut out, &mut SolveScratch::new()) {
         Ok(()) => (rank, true, Some(out), determined),
-        Err(SolveError::Inconsistent { .. }) => (rank, false, None, determined),
-        Err(e) => panic!("unexpected solve error: {e:?}"),
+        Err(InconsistentError { .. }) => (rank, false, None, determined),
     }
 }
 
@@ -224,7 +223,7 @@ fn ple_reference<F: FieldBuffer>(sys: &System<F>) -> (usize, bool, Option<Matrix
 /// reads that planted value back exactly.
 fn assert_solution_matches_ple<F: FieldBuffer>(
     sys: &System<F>,
-    solved: &Result<gfm::hybrid::Solution<F>, SolveError>,
+    solved: &Result<gfm::hybrid::Solution<F>, InconsistentError>,
     planted: Option<&[Vec<Elem<F>>]>,
 ) {
     let (rank_p, consistent_p, sol_p, determined_p) = ple_reference(sys);
@@ -268,10 +267,9 @@ fn assert_solution_matches_ple<F: FieldBuffer>(
                 }
             }
         }
-        Err(SolveError::Inconsistent { .. }) => {
+        Err(InconsistentError { .. }) => {
             assert!(!consistent_p, "hybrid rejected a consistent system");
         }
-        Err(e) => panic!("unexpected hybrid error: {e:?}"),
     }
 }
 
@@ -1101,10 +1099,7 @@ fn initial_inactive_inconsistent_systems_are_rejected() {
         ));
         let initial = subset(n, draw(&mut st, n), &mut st);
         let mut hybrid = sys.build_hybrid_with(&initial);
-        assert!(matches!(
-            hybrid.solve(),
-            Err(SolveError::Inconsistent { .. })
-        ));
+        assert!(matches!(hybrid.solve(), Err(InconsistentError { .. })));
     }
 }
 
@@ -1122,10 +1117,7 @@ fn all_inactive_inconsistent_system_is_rejected() {
     let mut bad = payload(&[0], &[E::ONE], &x, sym);
     bad[0] ^= 0xFF;
     hybrid.push_binary_row(&[0], &bad);
-    assert!(matches!(
-        hybrid.solve(),
-        Err(SolveError::Inconsistent { .. })
-    ));
+    assert!(matches!(hybrid.solve(), Err(InconsistentError { .. })));
 }
 
 #[test]
@@ -1215,13 +1207,13 @@ fn rfc_shaped_pi_initialization_keeps_sqrt_dense_block() {
 }
 
 #[test]
-#[should_panic(expected = "sorted and distinct")]
+#[should_panic(expected = "Hybrid::with_initial_inactive")]
 fn with_initial_inactive_rejects_unsorted() {
     _ = Hybrid::<Gf8B>::with_initial_inactive(4, 1, &[2, 2]);
 }
 
 #[test]
-#[should_panic(expected = "out of range")]
+#[should_panic(expected = "Hybrid::with_initial_inactive")]
 fn with_initial_inactive_rejects_out_of_range() {
     _ = Hybrid::<Gf8B>::with_initial_inactive(4, 1, &[4]);
 }
@@ -1415,10 +1407,7 @@ fn deferred_dense_band_inconsistent_is_rejected() {
         poisoned,
     ));
     let mut hybrid = build_hybrid_deferring(&sys, 1, &initial);
-    assert!(matches!(
-        hybrid.solve(),
-        Err(SolveError::Inconsistent { .. })
-    ));
+    assert!(matches!(hybrid.solve(), Err(InconsistentError { .. })));
 }
 
 #[test]
@@ -1560,7 +1549,7 @@ fn replayed_solve_reports_the_same_inconsistency() {
     sys.rows[duplicate].2 = corrupt;
     let fresh = build_hybrid_deferring(&sys, band, &initial).solve();
     match (replayed, fresh) {
-        (Err(SolveError::Inconsistent { row: left }), Err(SolveError::Inconsistent { row })) => {
+        (Err(InconsistentError { row: left, .. }), Err(InconsistentError { row, .. })) => {
             assert_eq!(left, row);
         }
         other => panic!("expected matching inconsistency, got {other:?}"),
@@ -1649,10 +1638,7 @@ fn zero_coefficients_never_pivot() {
     for ingress in 0..3 {
         // `0 · x0 = 5` has no solution.
         let mut hybrid = zero_coefficient_hybrid(&[(&[0], &[0], 5)], ingress);
-        assert!(matches!(
-            hybrid.solve(),
-            Err(SolveError::Inconsistent { .. })
-        ));
+        assert!(matches!(hybrid.solve(), Err(InconsistentError { .. })));
 
         // `0 · x0 + x1 = 3` determines x1 alone.
         let mut hybrid = zero_coefficient_hybrid(&[(&[0, 1], &[0, 1], 3)], ingress);
@@ -1670,4 +1656,141 @@ fn zero_coefficients_never_pivot() {
         assert_eq!(solution.value(0), &[9]);
         assert_eq!(solution.value(1), &[3]);
     }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+#[should_panic(expected = "Hybrid::push_binary_row")]
+fn hybrid_accepts_the_maximum_column_count_but_not_that_index() {
+    let mut solver = Hybrid::<Gf8B>::new(u32::MAX as usize, 0);
+    solver.push_binary_row(&[u32::MAX], &[]);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+#[should_panic(expected = "Hybrid::new")]
+fn hybrid_rejects_more_than_u32_columns() {
+    let _ = Hybrid::<Gf8B>::new(u32::MAX as usize + 1, 0);
+}
+
+#[test]
+#[should_panic(expected = "Hybrid::new")]
+fn hybrid_rejects_unrepresentable_output_geometry() {
+    let _ = Hybrid::<Gf8B>::new(2, usize::MAX);
+}
+
+#[test]
+#[should_panic(expected = "Hybrid::push_binary_row")]
+fn push_binary_row_rejects_unsorted_support() {
+    let mut solver = Hybrid::<Gf8B>::new(3, 1);
+    solver.push_binary_row(&[2, 1], &[0]);
+}
+
+#[test]
+#[should_panic(expected = "Hybrid::push_field_row")]
+fn push_field_row_rejects_mismatched_coefficient_count() {
+    let mut solver = Hybrid::<Gf8B>::new(3, 1);
+    solver.push_field_row(&[0, 1], &[E::ONE], &[0]);
+}
+
+#[test]
+#[should_panic(expected = "Hybrid::push_deferred_field_row")]
+fn push_deferred_field_row_rejects_a_bad_payload() {
+    let mut solver = Hybrid::<Gf8B>::new(3, 1);
+    solver.push_deferred_field_row(&[0], &[E::ONE], &[]);
+}
+
+#[test]
+#[should_panic(expected = "Hybrid::replace_rhs")]
+fn replace_rhs_rejects_a_missing_equation() {
+    let mut solver = Hybrid::<Gf8B>::new(3, 1);
+    solver.replace_rhs(0, &[0]);
+}
+
+#[test]
+#[should_panic(expected = "Hybrid::solve_into")]
+fn solve_into_rejects_a_wrong_output_shape() {
+    let mut solver = Hybrid::<Gf8B>::new(3, 1);
+    for column in 0..3u32 {
+        solver.push_binary_row(&[column], &[1]);
+    }
+    let mut values = Matrix::<Gf8B>::zeros(2, 1).unwrap();
+    let mut determined = vec![false; 3];
+    let _ = solver.solve_into(&mut values, &mut determined);
+}
+
+#[test]
+fn extend_equations_reports_its_own_error_and_leaves_the_system_unchanged() {
+    let mut solver = Hybrid::<Gf8B>::new(2, 1);
+    solver.push_binary_row(&[0], &[7]);
+    let mut values = Matrix::<Gf8B>::zeros(2, 1).unwrap();
+    let mut determined = [false; 2];
+    assert_eq!(solver.solve_into(&mut values, &mut determined).unwrap(), 1);
+
+    let mut source = System::new(2, 1);
+    source.rows.push((vec![1], vec![E::ONE], vec![9]));
+    source.rows.push((vec![2], vec![E::ONE], vec![3]));
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        solver.extend_equations(&source);
+    }))
+    .unwrap_err();
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(message.contains("Hybrid::extend_equations"), "{message}");
+
+    assert_eq!(
+        solver.resolve_into(&mut values, &mut determined).unwrap(),
+        1
+    );
+    assert_eq!(determined, [true, false]);
+    assert_eq!(values.row(0), &[7]);
+    // Rebuilding rather than replaying must also see only the original row.
+    assert_eq!(solver.solve_into(&mut values, &mut determined).unwrap(), 1);
+}
+
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn dense_workspace_capacity_panics_before_writing_outputs() {
+    let cols = 50_000;
+    let mut solver = Hybrid::<Gf8B>::new(cols, 1);
+    let mut values = Matrix::<Gf8B>::from_rows(cols, 1, &vec![7; cols]).unwrap();
+    let mut determined = vec![true; cols];
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = solver.resolve_into(&mut values, &mut determined);
+    }))
+    .unwrap_err();
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(message.contains("Hybrid::resolve_into"), "{message}");
+    assert!(determined.iter().all(|&bit| bit));
+    assert!((0..cols).all(|row| values.row(row) == [7]));
+}
+
+#[test]
+#[should_panic(expected = "Hybrid::resolve_into")]
+fn resolve_into_rejects_a_wrong_determinedness_length() {
+    let mut solver = Hybrid::<Gf8B>::new(3, 1);
+    let mut values = Matrix::<Gf8B>::zeros(3, 1).unwrap();
+    let mut determined = vec![false; 2];
+    let _ = solver.resolve_into(&mut values, &mut determined);
+}
+
+#[test]
+#[should_panic(expected = "Solution::value")]
+fn solution_value_rejects_an_out_of_range_column() {
+    let mut solver = Hybrid::<Gf8B>::new(2, 1);
+    for column in 0..2u32 {
+        solver.push_binary_row(&[column], &[1]);
+    }
+    let solution = solver.solve().unwrap();
+    let _ = solution.value(2);
+}
+
+#[test]
+#[should_panic(expected = "Solution::is_determined")]
+fn solution_is_determined_rejects_an_out_of_range_column() {
+    let mut solver = Hybrid::<Gf8B>::new(2, 1);
+    for column in 0..2u32 {
+        solver.push_binary_row(&[column], &[1]);
+    }
+    let solution = solver.solve().unwrap();
+    let _ = solution.is_determined(2);
 }

@@ -15,7 +15,7 @@ mod common;
 use common::Gf8B;
 use common::{draw, noise};
 
-use gfm::SolveError;
+use gfm::InconsistentError;
 use gfm::bits::{BitMatrix, Ple, PleScratch, SolveScratch};
 use gfm::dense::{Matrix, Ple as DensePle};
 use gfm::internals::{BitPleInternals, PleInternals};
@@ -435,7 +435,7 @@ fn inverse_reports_singular_and_leaves_output_untouched() {
         let mut out = bit_matrix(&naive_noise(n, n, 0xABCD ^ n as u64), n);
         let before = out.clone();
         let err = ple.inverse_into(&mut out).unwrap_err();
-        assert_eq!(err, SolveError::Singular { rank, order: n });
+        assert_eq!((err.rank, err.order), (rank, n));
         assert_eq!(out, before, "output mutated on Singular");
     }
 }
@@ -481,10 +481,8 @@ fn solve_reports_genuine_inconsistency() {
     let err = ple
         .solve_into(&bit_matrix(&b, 1), &mut out, &mut SolveScratch::new())
         .unwrap_err();
-    let SolveError::Inconsistent { row } = err else {
-        panic!("expected Inconsistent, got {err:?}");
-    };
-    assert!(row >= rank && row < m, "named row {row} is not a tail row");
+    let InconsistentError { row, .. } = err;
+    assert!(row < m, "named row {row} is not an original row");
     assert_eq!(out, before, "output mutated on Inconsistent");
 }
 
@@ -748,4 +746,19 @@ mod byte_for_byte {
             assert_eq!(plain_cols, table_cols);
         }
     }
+}
+
+#[test]
+fn inconsistent_row_maps_to_the_original_row() {
+    // The two pivots give row order [1, 2, 0]; the inverse would name row 1
+    // rather than the contradictory original row 0.
+    let a = BitMatrix::from_rows(3, 2, &[0b00, 0b01, 0b10]).unwrap();
+    let b = BitMatrix::from_rows(3, 1, &[1, 0, 0]).unwrap();
+    let ple = Ple::decompose(a, &mut PleScratch::new());
+    let mut out = BitMatrix::from_rows(2, 1, &[1, 1]).unwrap();
+    let err = ple
+        .solve_into(&b, &mut out, &mut SolveScratch::new())
+        .unwrap_err();
+    assert_eq!(err.row, 0);
+    assert!(out.get(0, 0) && out.get(1, 0));
 }

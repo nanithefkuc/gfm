@@ -15,7 +15,7 @@ use core::fmt;
 
 use fgf::{Elem, FieldBuffer, FieldElem, ops};
 
-use crate::SolveError;
+use crate::SingularError;
 use crate::dense::Matrix;
 
 /// A compact, stack-owned `K × K` matrix of order at most 64.
@@ -55,9 +55,20 @@ impl<F: FieldBuffer, const K: usize> SmallMatrix<F, K> {
     ///
     /// Panics unless `matrix` is `K × K`.
     #[must_use]
+    #[track_caller]
     pub fn from_matrix(matrix: &Matrix<F>) -> Self {
-        assert_eq!(matrix.rows(), K, "small-matrix row count");
-        assert_eq!(matrix.cols(), K, "small-matrix column count");
+        assert_eq!(
+            matrix.rows(),
+            K,
+            "SmallMatrix::from_matrix: matrix has {} rows, expected {K}",
+            matrix.rows()
+        );
+        assert_eq!(
+            matrix.cols(),
+            K,
+            "SmallMatrix::from_matrix: matrix has {} columns, expected {K}",
+            matrix.cols()
+        );
         let mut result = Self::zeros();
         for row in 0..K {
             for col in 0..K {
@@ -73,7 +84,12 @@ impl<F: FieldBuffer, const K: usize> SmallMatrix<F, K> {
     ///
     /// Panics if `row` or `col` is outside `0..K`.
     #[must_use]
+    #[track_caller]
     pub fn get(&self, row: usize, col: usize) -> Elem<F> {
+        assert!(
+            row < K && col < K,
+            "SmallMatrix::get: index ({row}, {col}) out of bounds for {K}x{K}"
+        );
         self.data[row][col]
     }
 
@@ -82,7 +98,12 @@ impl<F: FieldBuffer, const K: usize> SmallMatrix<F, K> {
     /// # Panics
     ///
     /// Panics if `row` or `col` is outside `0..K`.
+    #[track_caller]
     pub fn set(&mut self, row: usize, col: usize, value: Elem<F>) {
+        assert!(
+            row < K && col < K,
+            "SmallMatrix::set: index ({row}, {col}) out of bounds for {K}x{K}"
+        );
         self.data[row][col] = value;
         if F::BYTES == 1 {
             F::encode(&mut self.one_byte[row][col..=col], value);
@@ -129,14 +150,15 @@ impl<F: FieldBuffer, const K: usize> SmallMatrix<F, K> {
         }
         rank
     }
-    fn solve_one_byte(&self, rhs: &Matrix<F>, out: &mut Matrix<F>) -> Result<(), SolveError> {
+    fn solve_one_byte(&self, rhs: &Matrix<F>, out: &mut Matrix<F>) -> Result<(), SingularError> {
         let mut a = self.one_byte;
         for row in 0..K {
             out.row_mut(row).copy_from_slice(rhs.row(row));
         }
         for pivot in 0..K {
-            let Some(found) = (pivot..K).find(|&row| a[row][pivot] != 0) else {
-                return Err(SolveError::Singular {
+            let Some(found) = (pivot..K).find(|&row| !F::decode(&a[row][pivot..=pivot]).is_zero())
+            else {
+                return Err(SingularError {
                     rank: self.rank(),
                     order: K,
                 });
@@ -185,16 +207,34 @@ impl<F: FieldBuffer, const K: usize> SmallMatrix<F, K> {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Singular`] if the coefficient matrix is rank-deficient.
-    /// `out` may be modified in that case.
+    /// [`SingularError`] if the coefficient matrix is rank-deficient. `out`
+    /// may be modified in that case.
     ///
     /// # Panics
     ///
-    /// Panics unless `rhs` and `out` both have `K` rows and equal column counts.
-    pub fn solve_into(&self, rhs: &Matrix<F>, out: &mut Matrix<F>) -> Result<(), SolveError> {
-        assert_eq!(rhs.rows(), K, "right-hand-side row count");
-        assert_eq!(out.rows(), K, "solution row count");
-        assert_eq!(rhs.cols(), out.cols(), "solution column count");
+    /// Panics unless `rhs` and `out` both have `K` rows and equal column
+    /// counts.
+    #[track_caller]
+    pub fn solve_into(&self, rhs: &Matrix<F>, out: &mut Matrix<F>) -> Result<(), SingularError> {
+        assert_eq!(
+            rhs.rows(),
+            K,
+            "SmallMatrix::solve_into: right-hand side has {} rows, expected {K}",
+            rhs.rows()
+        );
+        assert_eq!(
+            out.rows(),
+            K,
+            "SmallMatrix::solve_into: solution has {} rows, expected {K}",
+            out.rows()
+        );
+        assert_eq!(
+            rhs.cols(),
+            out.cols(),
+            "SmallMatrix::solve_into: right-hand side has {} columns, solution has {}",
+            rhs.cols(),
+            out.cols()
+        );
         if F::BYTES == 1 {
             return self.solve_one_byte(rhs, out);
         }
@@ -204,7 +244,7 @@ impl<F: FieldBuffer, const K: usize> SmallMatrix<F, K> {
         }
         for pivot in 0..K {
             let Some(found) = (pivot..K).find(|&row| !a[row][pivot].is_zero()) else {
-                return Err(SolveError::Singular {
+                return Err(SingularError {
                     rank: self.rank(),
                     order: K,
                 });

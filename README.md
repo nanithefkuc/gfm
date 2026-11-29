@@ -98,14 +98,15 @@ A decomposition provides `rank`, `det`, `rref_into`, `right_kernel_into`,
 `solve_into`, `inverse_into`, its pivot rows, and the column rank profile. Rank deficiency
 is a normal result, not a decomposition error. Dense `solve_into` chooses the
 solution with free variables zero; an inconsistent system returns
-`SolveError::Inconsistent` without changing its output. Each operation documents
-its required output shape and whether invalid geometry returns an error or
-panics.
+`InconsistentError` without changing its output, and `inverse_into` returns
+`SingularError` for a rank-deficient square matrix. `SmallMatrix::solve_into`
+also returns `SingularError` for a rank-deficient coefficient matrix.
+Matrix and echelon constructors return `CapacityError` when the requested
+geometry cannot be represented. A malformed operand shape panics naming
+the operation.
 
-The [dense module](https://docs.rs/gfm/2.0.0/gfm/dense/index.html) defines the
-field-element matrix API; the
-[bits module](https://docs.rs/gfm/2.0.0/gfm/bits/index.html) provides the GF(2)
-counterpart.
+The [dense module](src/dense.rs) defines the field-element matrix API; the
+[bits module](src/bits.rs) provides the GF(2) counterpart.
 
 ## Streaming and sparse systems
 
@@ -128,9 +129,8 @@ A graph crate or codec feeds its own equation store through
 `solve_into` re-analyzes the system; `replace_rhs` and `resolve_into` explicitly
 reuse coefficient analysis for changed payloads.
 
-The [incremental module](https://docs.rs/gfm/2.0.0/gfm/incremental/index.html)
-and [hybrid module](https://docs.rs/gfm/2.0.0/gfm/hybrid/index.html) define input
-validation, storage reuse, and solution access.
+The [incremental module](src/incremental.rs) and [hybrid module](src/hybrid.rs)
+define input validation, storage reuse, and solution access.
 
 ## Features
 

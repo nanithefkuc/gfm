@@ -106,14 +106,14 @@ fn steady_state_ops_do_not_allocate() {
         black_box(v.row_mut(8));
     }
     m.swap_rows(0, 36);
-    m.apply_row_perm(&p).unwrap();
+    m.apply_row_perm(&p);
     m.compact_rows();
     p.apply(&mut probe);
     p.apply_inv(&mut probe);
     black_box(p.parity());
     black_box(p.len());
     bm.swap_rows(1, 35);
-    bm.apply_row_perm(&p).unwrap();
+    bm.apply_row_perm(&p);
     bm.compact_rows();
     bm.set(2, 99, true);
     black_box(bm.get(2, 99));
@@ -260,4 +260,29 @@ fn steady_state_ops_do_not_allocate() {
         0,
         "hybrid solve allocated in steady state",
     );
+}
+
+#[test]
+fn occupied_units_do_not_allocate_after_advancing() {
+    use gfm::incremental::Innovation;
+
+    // Warm `fgf`'s one-time backend dispatch cache before the counted interval
+    // so process-isolated runs (e.g. `nextest` with `SIMD_BACKEND` set) do not
+    // attribute `simdispatch`'s env lookup to `absorb_unit`.
+    let _ = fgf::backend_for::<Gf8B>();
+
+    for mode in [EchelonMode::Forward, EchelonMode::PropagateUnits] {
+        let mut ech = Echelon::<Gf8B>::new(3, 2, mode).unwrap();
+        ech.advance_prefix(2);
+        ech.absorb(&[1, 1, 0], &[7, 9]);
+
+        let start = alloc_count();
+        let innovative = ech.absorb_unit(0, &[3, 5]);
+        let dependent = ech.absorb_unit(1, &[4, 12]);
+        let allocated = alloc_count() - start;
+
+        assert_eq!(innovative, Innovation::Innovative { pivot: 1 });
+        assert_eq!(dependent, Innovation::Dependent);
+        assert_eq!(allocated, 0, "{mode:?}");
+    }
 }

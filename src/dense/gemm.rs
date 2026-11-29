@@ -17,8 +17,9 @@ use crate::dense::Matrix;
 /// # Panics
 ///
 /// Panics unless `out` is `a.rows × b.cols` and `a.cols == b.rows`.
+#[track_caller]
 pub fn mul_into<F: FieldBuffer>(out: &mut Matrix<F>, a: &Matrix<F>, b: &Matrix<F>) {
-    check_shapes(out, a, b);
+    check_shapes("mul_into", out, a, b);
     for r in 0..out.rows() {
         out.row_mut(r).fill(0);
     }
@@ -30,8 +31,9 @@ pub fn mul_into<F: FieldBuffer>(out: &mut Matrix<F>, a: &Matrix<F>, b: &Matrix<F
 /// # Panics
 ///
 /// Panics unless `c` is `a.rows × b.cols` and `a.cols == b.rows`.
+#[track_caller]
 pub fn mul_add<F: FieldBuffer>(c: &mut Matrix<F>, a: &Matrix<F>, b: &Matrix<F>) {
-    check_shapes(c, a, b);
+    check_shapes("mul_add", c, a, b);
     for i in 0..c.rows() {
         for t in 0..a.cols() {
             let f = a.get(i, t);
@@ -43,11 +45,22 @@ pub fn mul_add<F: FieldBuffer>(c: &mut Matrix<F>, a: &Matrix<F>, b: &Matrix<F>) 
     }
 }
 
-fn check_shapes<F: FieldBuffer>(c: &Matrix<F>, a: &Matrix<F>, b: &Matrix<F>) {
+#[track_caller]
+fn check_shapes<F: FieldBuffer>(op: &str, c: &Matrix<F>, a: &Matrix<F>, b: &Matrix<F>) {
     assert_eq!(
         (c.rows(), c.cols()),
         (a.rows(), b.cols()),
-        "matrix multiply shape mismatch",
+        "{op}: output is {}x{}, expected {}x{}",
+        c.rows(),
+        c.cols(),
+        a.rows(),
+        b.cols()
     );
-    assert_eq!(a.cols(), b.rows(), "matrix multiply shape mismatch");
+    assert_eq!(
+        a.cols(),
+        b.rows(),
+        "{op}: left operand has {} columns, right operand has {} rows",
+        a.cols(),
+        b.rows()
+    );
 }

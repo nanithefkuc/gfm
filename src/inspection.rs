@@ -2,7 +2,7 @@
 
 use fgf::FieldBuffer;
 
-use crate::SolveError;
+use crate::InconsistentError;
 use crate::bits::{BitMatrix, Ple as BitPle, PleScratch as BitPleScratch};
 use crate::dense::{Matrix, Perm, Ple};
 use crate::hybrid::{Hybrid, Solution, SolveStats};
@@ -182,18 +182,21 @@ pub trait HybridInternals<F: FieldBuffer> {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Inconsistent`] if the system has no solution.
+    /// [`InconsistentError`] if the system has no solution.
     ///
     /// # Panics
     ///
-    /// Panics if the requested output geometry overflows `usize`.
-    fn solve_reported(&mut self, defer: bool) -> Result<(Solution<F>, SolveStats), SolveError>;
+    /// Panics under the same conditions as [`Hybrid::solve`].
+    fn solve_reported(
+        &mut self,
+        defer: bool,
+    ) -> Result<(Solution<F>, SolveStats), InconsistentError>;
 
     /// Allocation-free form of [`Self::solve_reported`].
     ///
     /// # Errors
     ///
-    /// [`SolveError::Inconsistent`] if the system has no solution.
+    /// [`InconsistentError`] if the system has no solution.
     ///
     /// # Panics
     ///
@@ -203,12 +206,15 @@ pub trait HybridInternals<F: FieldBuffer> {
         defer: bool,
         values: &mut Matrix<F>,
         determined: &mut [bool],
-    ) -> Result<SolveStats, SolveError>;
+    ) -> Result<SolveStats, InconsistentError>;
 }
 
 #[allow(dead_code)] // Reached through the `internals` facade.
 impl<F: FieldBuffer> HybridInternals<F> for Hybrid<F> {
-    fn solve_reported(&mut self, defer: bool) -> Result<(Solution<F>, SolveStats), SolveError> {
+    fn solve_reported(
+        &mut self,
+        defer: bool,
+    ) -> Result<(Solution<F>, SolveStats), InconsistentError> {
         Hybrid::solve_reported(self, defer)
     }
 
@@ -217,7 +223,7 @@ impl<F: FieldBuffer> HybridInternals<F> for Hybrid<F> {
         defer: bool,
         values: &mut Matrix<F>,
         determined: &mut [bool],
-    ) -> Result<SolveStats, SolveError> {
+    ) -> Result<SolveStats, InconsistentError> {
         Hybrid::solve_into_reported(self, defer, values, determined)
     }
 }

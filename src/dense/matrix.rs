@@ -17,7 +17,7 @@ use core::marker::PhantomData;
 
 use fgf::{Elem, FieldBuffer};
 
-use crate::GeometryError;
+use crate::CapacityError;
 use crate::dense::layout::{aligned_zeroed, pitch_for};
 use crate::dense::{Perm, invert_in_place};
 
@@ -51,14 +51,29 @@ pub struct Matrix<F: FieldBuffer> {
 
 impl<F: FieldBuffer> Matrix<F> {
     /// Validates the geometry and returns `(cols_bytes, pitch)`.
-    fn geometry(rows: usize, cols: usize) -> Result<(usize, usize), GeometryError> {
-        let cols_bytes = cols.checked_mul(F::BYTES).ok_or(GeometryError::Overflow {
-            rows: cols,
-            pitch: F::BYTES,
-        })?;
-        let pitch = pitch_for(cols_bytes)?;
-        rows.checked_mul(pitch)
-            .ok_or(GeometryError::Overflow { rows, pitch })?;
+    ///
+    /// Rejects every shape whose backing region, indirect row map, or
+    /// alignment slack could not be addressed as a single slice.
+    pub(crate) fn geometry(rows: usize, cols: usize) -> Result<(usize, usize), CapacityError> {
+        let capacity = || CapacityError { rows, cols };
+        let map_bytes = rows
+            .checked_mul(core::mem::size_of::<usize>())
+            .ok_or_else(capacity)?;
+        if map_bytes > isize::MAX as usize {
+            return Err(capacity());
+        }
+        let cols_bytes = cols.checked_mul(F::BYTES).ok_or_else(capacity)?;
+        let pitch = pitch_for(cols_bytes).ok_or_else(capacity)?;
+        if pitch > isize::MAX as usize {
+            return Err(capacity());
+        }
+        let region_bytes = rows
+            .checked_mul(pitch)
+            .and_then(|n| n.checked_add(ALIGN - 1))
+            .is_some_and(|n| isize::try_from(n).is_ok());
+        if !region_bytes {
+            return Err(capacity());
+        }
         Ok((cols_bytes, pitch))
     }
 
@@ -66,8 +81,8 @@ impl<F: FieldBuffer> Matrix<F> {
     ///
     /// # Errors
     ///
-    /// [`GeometryError::Overflow`] if the geometry overflows `usize`.
-    pub fn zeros(rows: usize, cols: usize) -> Result<Self, GeometryError> {
+    /// [`CapacityError`] if the geometry cannot be represented.
+    pub fn zeros(rows: usize, cols: usize) -> Result<Self, CapacityError> {
         let (_, pitch) = Self::geometry(rows, cols)?;
         let (buf, off) = aligned_zeroed(rows * pitch);
         Ok(Self {
@@ -85,8 +100,8 @@ impl<F: FieldBuffer> Matrix<F> {
     ///
     /// # Errors
     ///
-    /// [`GeometryError::Overflow`] if the geometry overflows `usize`.
-    pub fn identity(n: usize) -> Result<Self, GeometryError> {
+    /// [`CapacityError`] if the geometry cannot be represented.
+    pub fn identity(n: usize) -> Result<Self, CapacityError> {
         let mut m = Self::zeros(n, n)?;
         for i in 0..n {
             m.set(i, i, Elem::<F>::ONE);
@@ -101,26 +116,24 @@ impl<F: FieldBuffer> Matrix<F> {
     ///
     /// # Errors
     ///
-    /// [`GeometryError::Ragged`] if `data` is not a whole number of elements,
-    /// [`GeometryError::Shape`] if its length does not match the declared
-    /// shape, [`GeometryError::Overflow`] if the geometry overflows `usize`.
-    pub fn from_rows(rows: usize, cols: usize, data: &[u8]) -> Result<Self, GeometryError> {
-        if !data.len().is_multiple_of(F::BYTES) {
-            return Err(GeometryError::Ragged {
-                len: data.len(),
-                element_bytes: F::BYTES,
-            });
-        }
-        let (cols_bytes, _) = Self::geometry(rows, cols)?;
-        // `rows * cols_bytes <= rows * pitch`, already checked above.
-        let expected = rows * cols_bytes;
-        if data.len() != expected {
-            return Err(GeometryError::Shape {
-                lhs: (rows, cols),
-                rhs: (data.len() / F::BYTES, 1),
-            });
-        }
+    /// [`CapacityError`] if the geometry cannot be represented.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `data.len()` is exactly `rows * cols * F::BYTES`.
+    #[track_caller]
+    pub fn from_rows(rows: usize, cols: usize, data: &[u8]) -> Result<Self, CapacityError> {
+        let expected = rows.checked_mul(cols).and_then(|n| n.checked_mul(F::BYTES));
+        assert!(
+            expected == Some(data.len()),
+            "Matrix::from_rows: data length {} does not match shape ({}, {}) with {}-byte elements",
+            data.len(),
+            rows,
+            cols,
+            F::BYTES
+        );
         let mut m = Self::zeros(rows, cols)?;
+        let cols_bytes = m.live_bytes();
         for r in 0..rows {
             m.row_mut(r)
                 .copy_from_slice(&data[r * cols_bytes..(r + 1) * cols_bytes]);
@@ -176,8 +189,13 @@ impl<F: FieldBuffer> Matrix<F> {
     /// # Panics
     ///
     /// Panics if `r` is out of bounds.
+    #[track_caller]
     pub(crate) fn row_offset(&self, r: usize) -> usize {
-        assert!(r < self.rows, "row index out of bounds");
+        assert!(
+            r < self.rows,
+            "Matrix::row_offset: row {r} out of bounds for {} rows",
+            self.rows
+        );
         self.map[r] * self.pitch
     }
 
@@ -187,8 +205,14 @@ impl<F: FieldBuffer> Matrix<F> {
     ///
     /// Panics if either index is out of bounds.
     #[must_use]
+    #[track_caller]
     pub fn get(&self, row: usize, col: usize) -> Elem<F> {
-        assert!(row < self.rows && col < self.cols, "index out of bounds");
+        assert!(
+            row < self.rows && col < self.cols,
+            "Matrix::get: index ({row}, {col}) out of bounds for {}x{}",
+            self.rows,
+            self.cols
+        );
         let start = self.map[row] * self.pitch + col * F::BYTES;
         F::decode(&self.region()[start..start + F::BYTES])
     }
@@ -198,8 +222,14 @@ impl<F: FieldBuffer> Matrix<F> {
     /// # Panics
     ///
     /// Panics if either index is out of bounds.
+    #[track_caller]
     pub fn set(&mut self, row: usize, col: usize, value: Elem<F>) {
-        assert!(row < self.rows && col < self.cols, "index out of bounds");
+        assert!(
+            row < self.rows && col < self.cols,
+            "Matrix::set: index ({row}, {col}) out of bounds for {}x{}",
+            self.rows,
+            self.cols
+        );
         let start = self.map[row] * self.pitch + col * F::BYTES;
         F::encode(&mut self.region_mut()[start..start + F::BYTES], value);
     }
@@ -211,8 +241,13 @@ impl<F: FieldBuffer> Matrix<F> {
     ///
     /// Panics if `r` is out of bounds.
     #[must_use]
+    #[track_caller]
     pub fn row(&self, r: usize) -> &[u8] {
-        assert!(r < self.rows, "row index out of bounds");
+        assert!(
+            r < self.rows,
+            "Matrix::row: row {r} out of bounds for {} rows",
+            self.rows
+        );
         let start = self.map[r] * self.pitch;
         &self.region()[start..start + self.live_bytes()]
     }
@@ -224,8 +259,13 @@ impl<F: FieldBuffer> Matrix<F> {
     ///
     /// Panics if `r` is out of bounds.
     #[must_use]
+    #[track_caller]
     pub fn row_mut(&mut self, r: usize) -> &mut [u8] {
-        assert!(r < self.rows, "row index out of bounds");
+        assert!(
+            r < self.rows,
+            "Matrix::row_mut: row {r} out of bounds for {} rows",
+            self.rows
+        );
         let start = self.map[r] * self.pitch;
         let live = self.live_bytes();
         &mut self.region_mut()[start..start + live]
@@ -238,8 +278,13 @@ impl<F: FieldBuffer> Matrix<F> {
     /// # Panics
     ///
     /// Panics if either index is out of bounds.
+    #[track_caller]
     pub fn swap_rows(&mut self, a: usize, b: usize) {
-        assert!(a < self.rows && b < self.rows, "row index out of bounds");
+        assert!(
+            a < self.rows && b < self.rows,
+            "Matrix::swap_rows: rows ({a}, {b}) out of bounds for {} rows",
+            self.rows
+        );
         self.map.swap(a, b);
     }
 
@@ -247,35 +292,36 @@ impl<F: FieldBuffer> Matrix<F> {
     /// logical row `p`'s image of `r` before. An index operation on the row
     /// map; the data does not move.
     ///
-    /// # Errors
+    /// # Panics
     ///
-    /// [`GeometryError::Shape`] if `p` does not act on `rows` positions.
-    /// The matrix is left unchanged in that case.
-    pub fn apply_row_perm(&mut self, p: &Perm) -> Result<(), GeometryError> {
-        if p.len() != self.rows {
-            return Err(GeometryError::Shape {
-                lhs: (self.rows, self.cols),
-                rhs: (p.len(), p.len()),
-            });
-        }
+    /// Panics unless `p` acts on exactly `rows()` positions. The matrix is
+    /// left unchanged in that case.
+    #[track_caller]
+    pub fn apply_row_perm(&mut self, p: &Perm) {
+        assert!(
+            p.len() == self.rows,
+            "Matrix::apply_row_perm: permutation length {} does not match {} rows",
+            p.len(),
+            self.rows
+        );
         p.apply(&mut self.map);
-        Ok(())
     }
+
     /// Applies the inverse of `p` to the row order, without moving row data.
     ///
-    /// # Errors
+    /// # Panics
     ///
-    /// [`GeometryError::Shape`] if `p` does not act on `rows` positions.
-    /// The matrix is left unchanged in that case.
-    pub fn apply_row_perm_inv(&mut self, p: &Perm) -> Result<(), GeometryError> {
-        if p.len() != self.rows {
-            return Err(GeometryError::Shape {
-                lhs: (self.rows, self.cols),
-                rhs: (p.len(), p.len()),
-            });
-        }
+    /// Panics unless `p` acts on exactly `rows()` positions. The matrix is
+    /// left unchanged in that case.
+    #[track_caller]
+    pub fn apply_row_perm_inv(&mut self, p: &Perm) {
+        assert!(
+            p.len() == self.rows,
+            "Matrix::apply_row_perm_inv: permutation length {} does not match {} rows",
+            p.len(),
+            self.rows
+        );
         p.apply_inv(&mut self.map);
-        Ok(())
     }
 
     /// Physically reorders the rows to match the logical order and resets
@@ -304,9 +350,14 @@ impl<F: FieldBuffer> Matrix<F> {
     /// # Panics
     ///
     /// Panics if `a == b` or either is out of bounds.
+    #[track_caller]
     pub(crate) fn two_live_rows(&mut self, a: usize, b: usize) -> (&mut [u8], &mut [u8]) {
-        assert!(a != b, "rows must differ");
-        assert!(a < self.rows && b < self.rows, "row index out of bounds");
+        assert!(a != b, "two_live_rows: rows ({a}, {b}) must differ");
+        assert!(
+            a < self.rows && b < self.rows,
+            "two_live_rows: rows ({a}, {b}) out of bounds for {} rows",
+            self.rows
+        );
         let (pa, pb) = (self.map[a], self.map[b]);
         let (lo, hi) = if pa < pb { (pa, pb) } else { (pb, pa) };
         let pitch = self.pitch;
@@ -328,10 +379,12 @@ impl<F: FieldBuffer> Matrix<F> {
     /// # Panics
     ///
     /// Panics if either column is out of bounds.
+    #[track_caller]
     pub(crate) fn swap_cols(&mut self, c0: usize, c1: usize) {
         assert!(
             c0 < self.cols && c1 < self.cols,
-            "column index out of bounds"
+            "swap_cols: columns ({c0}, {c1}) out of bounds for {} columns",
+            self.cols
         );
         if c0 == c1 {
             return;
@@ -452,8 +505,13 @@ impl<F: FieldBuffer> Matrix<F> {
     /// # Panics
     ///
     /// Panics if `r` is out of bounds.
+    #[track_caller]
     pub(crate) fn physical_row_index(&self, r: usize) -> usize {
-        assert!(r < self.rows, "row index out of bounds");
+        assert!(
+            r < self.rows,
+            "Matrix::physical_row_index: row {r} out of bounds for {} rows",
+            self.rows
+        );
         self.map[r]
     }
 
@@ -493,8 +551,14 @@ impl<F: FieldBuffer> ViewMut<'_, F> {
     ///
     /// Panics if either index is out of bounds.
     #[must_use]
+    #[track_caller]
     pub fn get(&self, row: usize, col: usize) -> Elem<F> {
-        assert!(row < self.rows && col < self.cols, "index out of bounds");
+        assert!(
+            row < self.rows && col < self.cols,
+            "ViewMut::get: index ({row}, {col}) out of bounds for {}x{}",
+            self.rows,
+            self.cols
+        );
         let start = self.map[row] * self.pitch + col * F::BYTES;
         F::decode(&self.data[start..start + F::BYTES])
     }
@@ -504,8 +568,14 @@ impl<F: FieldBuffer> ViewMut<'_, F> {
     /// # Panics
     ///
     /// Panics if either index is out of bounds.
+    #[track_caller]
     pub fn set(&mut self, row: usize, col: usize, value: Elem<F>) {
-        assert!(row < self.rows && col < self.cols, "index out of bounds");
+        assert!(
+            row < self.rows && col < self.cols,
+            "ViewMut::set: index ({row}, {col}) out of bounds for {}x{}",
+            self.rows,
+            self.cols
+        );
         let start = self.map[row] * self.pitch + col * F::BYTES;
         F::encode(&mut self.data[start..start + F::BYTES], value);
     }
@@ -516,8 +586,13 @@ impl<F: FieldBuffer> ViewMut<'_, F> {
     ///
     /// Panics if `r` is out of bounds.
     #[must_use]
+    #[track_caller]
     pub fn row(&self, r: usize) -> &[u8] {
-        assert!(r < self.rows, "row index out of bounds");
+        assert!(
+            r < self.rows,
+            "ViewMut::row: row {r} out of bounds for {} rows",
+            self.rows
+        );
         let start = self.map[r] * self.pitch;
         &self.data[start..start + self.cols * F::BYTES]
     }
@@ -528,8 +603,13 @@ impl<F: FieldBuffer> ViewMut<'_, F> {
     ///
     /// Panics if `r` is out of bounds.
     #[must_use]
+    #[track_caller]
     pub fn row_mut(&mut self, r: usize) -> &mut [u8] {
-        assert!(r < self.rows, "row index out of bounds");
+        assert!(
+            r < self.rows,
+            "ViewMut::row_mut: row {r} out of bounds for {} rows",
+            self.rows
+        );
         let start = self.map[r] * self.pitch;
         let live = self.cols * F::BYTES;
         &mut self.data[start..start + live]

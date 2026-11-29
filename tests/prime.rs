@@ -14,7 +14,7 @@ use fgf::extension::QuadMersenne31;
 use fgf::prime::{Goldilocks, Mersenne31, PrimeIdentity};
 use fgf::{Elem, FieldElem};
 use fgf::{Field, FieldBuffer};
-use gfm::SolveError;
+use gfm::InconsistentError;
 use gfm::dense::{
     ALIGN, Matrix, Ple, SmallMatrix, SolveScratch, mul_add, mul_into, solve_lower_unit_assign,
     solve_upper_assign,
@@ -230,8 +230,7 @@ fn hybrid_reference<F: PrimeField>(
         &mut SolveScratch::new(),
     ) {
         Ok(()) => (rank, true, Some(out), determined),
-        Err(SolveError::Inconsistent { .. }) => (rank, false, None, determined),
-        Err(e) => panic!("unexpected reference solve error: {e:?}"),
+        Err(InconsistentError { .. }) => (rank, false, None, determined),
     }
 }
 
@@ -424,7 +423,7 @@ fn check_solve<F: PrimeField>() {
             &mut SolveScratch::new(),
         )
         .unwrap_err();
-    assert!(matches!(err, SolveError::Inconsistent { .. }));
+    assert!(matches!(err, InconsistentError { .. }));
 }
 
 /// Inverses over one prime field: both products are the identity.
@@ -454,7 +453,7 @@ fn check_inverse<F: PrimeField>() {
     let err = ple
         .inverse_into(&mut Matrix::<F>::zeros(3, 3).unwrap())
         .unwrap_err();
-    assert!(matches!(err, SolveError::Singular { .. }));
+    assert!(matches!(err, gfm::SingularError { .. }));
 }
 
 /// Determinants over one prime field against cofactor expansion.
@@ -571,7 +570,7 @@ fn check_small_k<F: PrimeField, const K: usize>() {
     let err = small
         .solve_into(&to_matrix::<F>(&b, 3), &mut out)
         .unwrap_err();
-    assert!(matches!(err, SolveError::Singular { .. }), "K={K}");
+    assert!(matches!(err, gfm::SingularError { .. }), "K={K}");
 }
 
 fn check_small<F: PrimeField>() {
@@ -721,7 +720,7 @@ fn hybrid_deficient_and_inconsistent_case<F: PrimeField>() {
     }
     hybrid.push_field_row(&support, &coeffs, &bumped);
     let err = hybrid.solve_into(&mut values, &mut determined).unwrap_err();
-    assert!(matches!(err, SolveError::Inconsistent { .. }));
+    assert!(matches!(err, InconsistentError { .. }));
     let (_, consistent_ref, _, _) = {
         let mut all_rows = rows.clone();
         all_rows.push((support, coeffs));
@@ -883,10 +882,8 @@ fn small_matrix_singular_error_reports_rank() {
         assert_eq!(a.rank(), 1);
         let rhs = Matrix::<F>::zeros(2, 1).unwrap();
         let mut out = Matrix::<F>::zeros(2, 1).unwrap();
-        assert_eq!(
-            a.solve_into(&rhs, &mut out),
-            Err(SolveError::Singular { rank: 1, order: 2 })
-        );
+        let err = a.solve_into(&rhs, &mut out).unwrap_err();
+        assert_eq!((err.rank, err.order), (1, 2));
     }
     check::<Mersenne31>();
     check::<Goldilocks>();

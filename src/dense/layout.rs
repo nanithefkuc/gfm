@@ -12,7 +12,6 @@
 //! and no branch, and let one aligned peel align every row of a group. The
 //! measured value of these invariants is recorded in `BENCHMARKS.md`.
 
-use crate::GeometryError;
 use alloc::boxed::Box;
 use alloc::vec;
 
@@ -20,17 +19,10 @@ use super::matrix::ALIGN;
 
 /// The smallest multiple of [`ALIGN`] that holds `row_bytes` bytes.
 ///
-/// # Errors
-///
-/// [`GeometryError::Overflow`] if rounding up would overflow `usize`.
-pub(crate) fn pitch_for(row_bytes: usize) -> Result<usize, GeometryError> {
-    let rounded = row_bytes
-        .checked_add(ALIGN - 1)
-        .ok_or(GeometryError::Overflow {
-            rows: row_bytes,
-            pitch: ALIGN,
-        })?;
-    Ok(rounded / ALIGN * ALIGN)
+/// Returns `None` if rounding up would overflow `usize`.
+pub(crate) fn pitch_for(row_bytes: usize) -> Option<usize> {
+    let rounded = row_bytes.checked_add(ALIGN - 1)?;
+    Some(rounded / ALIGN * ALIGN)
 }
 
 /// A zeroed heap buffer of at least `len` bytes plus the offset of its first
