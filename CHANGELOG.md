@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+## [2.0.0] - 2026-11-30
+
 ### Added
 
 - `simd512` feature, forwarding to `fgf`'s AVX-512 kernels on capable x86-64
@@ -168,6 +170,8 @@ All notable changes to this project are documented here. The format follows
   `absorb_unit` as a clearing call, and the packed-packet methods point at the
   noncanonical-lane contract.
   [#18](https://github.com/nanithefkuc/gfm/issues/18).
+
+Release PR: [#37](https://github.com/nanithefkuc/gfm/pull/37).
 
 ## [1.0.2] - 2026-11-27
 
