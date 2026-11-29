@@ -7,8 +7,9 @@
 //! does not move unless contiguous physical rows are required — then it moves
 //! once, through [`Matrix::compact_rows`].
 //!
-//! [`ViewMut`] is a cheap mutable re-borrow of the same state, the
-//! borrow-only counterpart of the owning container.
+//! [`ViewMut`] is a cheap mutable re-borrow of the same state. It is supplied
+//! only as the callback argument of [`Ple::redecompose`](crate::dense::Ple::redecompose);
+//! callers cannot construct one directly.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -422,9 +423,10 @@ impl<F: FieldBuffer> Matrix<F> {
         head[lo * pitch..(lo + 1) * pitch].swap_with_slice(&mut tail[..pitch]);
     }
 
-    /// Borrows the whole matrix as a mutable view.
+    /// Borrows the whole matrix as a mutable view for the decomposition
+    /// that owns it.
     #[must_use]
-    pub fn as_view_mut(&mut self) -> ViewMut<'_, F> {
+    pub(crate) fn as_view_mut(&mut self) -> ViewMut<'_, F> {
         // Destructure for disjoint field borrows: the data slice and the row
         // map come from different fields of the same `&mut self`.
         let Self {
@@ -523,6 +525,10 @@ impl<F: FieldBuffer> Matrix<F> {
 }
 
 /// A mutable borrow of a [`Matrix`]'s rows.
+///
+/// A `ViewMut` is obtained solely as the callback argument of
+/// [`Ple::redecompose`](crate::dense::Ple::redecompose); the crate exposes no
+/// constructor, so a caller never holds one outside that closure.
 pub struct ViewMut<'a, F: FieldBuffer> {
     data: &'a mut [u8],
     map: &'a mut [usize],

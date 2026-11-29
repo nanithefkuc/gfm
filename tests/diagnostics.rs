@@ -67,9 +67,11 @@ fn singular_errors_report_their_operands() {
 
 #[test]
 fn dense_debug_summaries_carry_shapes() {
-    let mut m = Matrix::<Gf8>::zeros(5, 7).unwrap();
+    let m = Matrix::<Gf8>::zeros(5, 7).unwrap();
     mentions(&format!("{m:?}"), &[5, 7]);
-    mentions(&format!("{:?}", m.as_view_mut()), &[5, 7]);
+    Ple::decompose(m).redecompose(|view| {
+        mentions(&format!("{view:?}"), &[5, 7]);
+    });
     let ple = Ple::decompose(Matrix::<Gf8>::identity(6).unwrap());
     mentions(&format!("{ple:?}"), &[6]);
     let small = SmallMatrix::<Gf8, 9>::zeros();

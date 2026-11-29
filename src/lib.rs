@@ -3,13 +3,36 @@
 //! byte lanes (`fgf::FieldBuffer`); bit-packed matrices cover GF(2).
 //!
 //! > `gfm` is a solver, not a codec. Field arithmetic and byte-buffer vector
-//! > primitives come from `fgf` — never re-implement them here. Sparse graph
-//! > topology, Tanner-graph generation, and peeling over a graph as symbols
-//! > arrive belong to `fgraph`; `hybrid`'s weight-one pivot rule is an
-//! > elimination order inside this crate's solve. Wire formats, shard
-//! > ownership, rate adaptation, degree distributions, and codec shells
-//! > belong to consumers. This crate receives a matrix and returns facts
-//! > about it.
+//! > primitives come from `fgf`, not this crate. Sparse graph topology,
+//! > Tanner-graph generation, and peeling over a graph as symbols arrive
+//! > belong to `fgraph`; `hybrid`'s weight-one pivot rule is an elimination
+//! > order inside this crate's solve. Wire formats, shard ownership, rate
+//! > adaptation, degree distributions, and codec shells belong to consumers.
+//! > This crate receives a matrix and returns facts about it.
+//!
+//! ## Example
+//!
+//! ```rust
+//! use fgf::FiniteField;
+//! use fgf::binary::{AES, Polynomial};
+//! use gfm::dense::{Matrix, Ple, SolveScratch};
+//!
+//! type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
+//!
+//! // x + y = 3 and y = 2, so x = 1.
+//! let a = Matrix::<Gf8>::from_rows(2, 2, &[1, 1, 0, 1]).unwrap();
+//! let rhs = Matrix::<Gf8>::from_rows(2, 1, &[3, 2]).unwrap();
+//! let factor = Ple::decompose(a);
+//! assert_eq!(factor.rank(), 2);
+//!
+//! let mut solution = Matrix::<Gf8>::zeros(2, 1).unwrap();
+//! let mut solve_scratch = SolveScratch::new();
+//! factor
+//!     .solve_into(&rhs, &mut solution, &mut solve_scratch)
+//!     .unwrap();
+//! assert_eq!(solution.row(0), &[1]);
+//! assert_eq!(solution.row(1), &[2]);
+//! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
