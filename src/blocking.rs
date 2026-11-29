@@ -1,10 +1,10 @@
 //! Dense-elimination blocking policy.
 //!
 //! Blocking is applied only where a measurement selected it; every other
-//! backend and shape uses the unblocked sweep. The comparison and the retained
-//! thresholds are recorded in `BENCHMARKS.md`. Backend selection itself is
-//! `fgf`'s: this module reads the resolved backend and adds no detector,
-//! override, or cache.
+//! backend and shape uses the unblocked sweep. The retained thresholds and
+//! their reproduction command are recorded under "Retained algorithm
+//! selections" in `BENCHMARKS.md`. Backend selection itself is `fgf`'s: this
+//! module reads the resolved backend and adds no detector, override, or cache.
 
 use core::any::TypeId;
 
@@ -32,10 +32,10 @@ pub(crate) fn is_measured_octet<F: FieldBuffer>() -> bool {
 /// Dense-elimination panel width for the active shape and backend.
 ///
 /// The widths and their order bounds are tuned geometry on the measured
-/// presentations, selected on the comparison recorded in `BENCHMARKS.md`:
-/// `blocked_64` beats unblocked AXPY through order 128 on `V3GfniCrypto`
-/// and `V4x` for `Gf8B`, `Gf8D`, and `Gf16`. Every other backend and
-/// presentation uses the unblocked sweep.
+/// presentations, recorded under "Retained algorithm selections" in
+/// `BENCHMARKS.md`: `blocked_64` beats unblocked AXPY through order 128 on
+/// `V3GfniCrypto` and `V4x` for `Gf8B`, `Gf8D`, and `Gf16`. Every other
+/// backend and presentation uses the unblocked sweep.
 pub(crate) fn panel_width<F: FieldBuffer>(rows: usize, cols: usize) -> usize {
     if !matches!(
         fgf::backend_for::<F>(),

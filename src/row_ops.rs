@@ -6,8 +6,9 @@ use fgf::{Elem, FieldBuffer, ops};
 /// Minimum contiguous update assigned to Rayon.
 ///
 /// This is an algorithm crossover: the point where the parallel chunk
-/// schedule beats `fgf`'s serial kernel, measured on the paired
-/// serial/parallel sweep recorded in `BENCHMARKS.md`.
+/// schedule beats `fgf`'s serial kernel. The retained threshold and its
+/// reproduction command are recorded under "Retained algorithm selections"
+/// in `BENCHMARKS.md`.
 #[cfg(feature = "parallel")]
 pub(crate) const PAR_MIN_BYTES: usize = 2 * 1024 * 1024;
 

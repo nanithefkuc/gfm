@@ -23,16 +23,18 @@ use crate::dense::Perm;
 /// trailing update over the slab.
 ///
 /// Tuned geometry: the width matches the plain update's one-byte selector
-/// window. The crossover sweep recorded in `BENCHMARKS.md` holds it fixed for
-/// both bulk modes; no width sweep is recorded.
+/// window. The retained selection under "Retained algorithm selections" in
+/// `BENCHMARKS.md` holds it fixed for both bulk modes; no width sweep is
+/// recorded.
 const SLAB_WIDTH: usize = 8;
 
 /// The order at which the bit decomposition switches the trailing update
 /// from the plain masked range XOR to the M4RI combination table.
 ///
 /// An algorithm crossover: the plain update reads its per-row selector in
-/// one masked byte-window load through `fgf::ops::bits::XorRange`, and the
-/// plain-versus-M4RI boundary measurements are recorded in `BENCHMARKS.md`.
+/// one masked byte-window load through `fgf::ops::bits::XorRange`. The
+/// retained threshold and its reproduction command are recorded under
+/// "Retained algorithm selections" in `BENCHMARKS.md`.
 const M4RI_CROSSOVER: usize = 192;
 
 /// A rank-revealing `P·A·Q = L·U` decomposition over GF(2).
