@@ -34,6 +34,13 @@ MIRI := ''
 # every line of the crate counts.
 COV_IGNORE := ''
 
+# Tiers that CI runs under Intel SDE in their own shard instead of on the
+# runner's own CPU: the hosted fleet differs in CPU generation, and
+# `SIMD_BACKEND` only downgrades, so `v4x` and `v3_gfni_crypto` coverage would
+# otherwise depend on which runner picked the job up. `GFM_REQUIRE_TIER` makes
+# each shard fail loudly when the emulated tier did not actually execute.
+COV_EMULATED_TIERS := 'v4x v3_gfni_crypto'
+
 
 # Generate the stable inventories, their metadata, and the one-path report
 # into `target/api/generated`. Every configuration builds unchanged and no
@@ -167,3 +174,131 @@ api-update: _api-generate
     cp -r target/api/generated/inventory api/inventory
     cp target/api/generated/metadata.txt api/metadata.txt
     echo "api: inventory rewritten; review git diff -- api/"
+
+
+# ── Sharded coverage (CI) ─────────────────────────────────────────────────────
+
+# One hosted coverage run that produces the profraw shard `SHARD` names:
+# `native` replays `justfile`'s coverage plan (all features, one forced run per
+# non-emulated tier, no-default features), and each `COV_EMULATED_TIERS` entry
+# runs its forced tier under Intel SDE, so the two strongest tiers execute in
+# CI whatever CPU the runner has. `GFM_REQUIRE_TIER` enforces execution: a
+# forced pass fails when a field's resolved backend differs from the request.
+# Each shard's profraw files and identity record land in `coverage-SHARD/` for
+# `just cover-merge` to gate. `just cover` remains the single-host form.
+[group('cover')]
+[positional-arguments]
+cover-shard SHARD:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shard=$1
+    emulated=({{COV_EMULATED_TIERS}})
+    if [[ "${shard}" != native ]]; then
+        valid=
+        for tier in "${emulated[@]}"; do
+            [[ "${shard}" == "${tier}" ]] && valid=1
+        done
+        if [[ -z "${valid}" ]]; then
+            printf 'cover-shard: unknown shard %s\n' "${shard}" >&2
+            exit 2
+        fi
+    fi
+    export CARGO_LLVM_COV_TARGET_DIR="${PWD}/target/llvm-cov-target"
+    export CARGO_PROFILE_TEST_OPT_LEVEL=0
+    run=(cargo llvm-cov nextest --locked --remap-path-prefix --no-report --no-tests=fail)
+    forced() {
+        echo "── SIMD_BACKEND=${1} (tier-execution enforced)"
+        SIMD_BACKEND="${1}" GFM_REQUIRE_TIER="${1}" "${run[@]}" --all-features
+    }
+    cargo llvm-cov clean --workspace
+    if [[ "${shard}" == native ]]; then
+        "${run[@]}" --all-features
+        for tier in {{TIERS}}; do
+            skip=
+            for entry in "${emulated[@]}"; do
+                [[ "${tier}" == "${entry}" ]] && skip=1
+            done
+            [[ -n "${skip}" ]] || forced "${tier}"
+        done
+        "${run[@]}" --no-default-features
+    else
+        forced "${shard}"
+    fi
+    out="coverage-${shard}"
+    rm -rf "${out}"
+    mkdir -p "${out}"
+    cp "${CARGO_LLVM_COV_TARGET_DIR}"/*.profraw "${out}"/
+    just _cover-identity "${shard}" > "${out}/identity"
+
+# The identity record a shard's merge is checked against: the shard name, the
+# exact tree, and the toolchain and tool versions that produced the profraw
+# files. Refuses an uncommitted tracked tree so a local shard cannot be merged
+# against a different source revision.
+[private]
+[positional-arguments]
+_cover-identity SHARD:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dirty=$(git status --porcelain --untracked-files=no)
+    if [[ -n "${dirty}" ]]; then
+        printf 'cover-identity: refusing to record an identity for uncommitted tracked changes\n' >&2
+        exit 1
+    fi
+    tree=$(git rev-parse 'HEAD^{tree}')
+    printf 'shard %s\ntree %s\n' "$1" "${tree}"
+    rustc -vV
+    cargo llvm-cov --version
+    cargo nextest --version | sed -n 1p
+    printf 'rustflags %s\n' "${RUSTFLAGS:-}"
+
+# Merge the shard profraw files into one instrumented workspace and run the
+# `COV_MIN` line gate over all of them. Every shard directory listed in
+# `native` plus `COV_EMULATED_TIERS` must be present, each with an identity
+# record matching this tree and at least one non-empty profraw file.
+# Workspace paths are remapped so the coverage mapping matches across checkouts.
+[group('cover')]
+cover-merge:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_PROFILE_TEST_OPT_LEVEL=0
+    export CARGO_LLVM_COV_TARGET_DIR="${PWD}/target/llvm-cov-target"
+    want=(native {{COV_EMULATED_TIERS}})
+    expected=$(printf 'coverage-%s\n' "${want[@]}" | sort)
+    present=$(find . -maxdepth 1 -type d -name 'coverage-*' -printf '%f\n' | sort)
+    if [[ "${present}" != "${expected}" ]]; then
+        printf 'cover-merge: expected shard directories:\n%s\nfound:\n%s\n' \
+            "${expected}" "${present:-<none>}" >&2
+        exit 1
+    fi
+    for shard in "${want[@]}"; do
+        dir="coverage-${shard}"
+        if ! just _cover-identity "${shard}" | diff -u "${dir}/identity" -; then
+            printf 'cover-merge: identity mismatch for shard %s\n' "${shard}" >&2
+            exit 1
+        fi
+        found=
+        for file in "${dir}"/*.profraw; do
+            if [[ -f "${file}" && -s "${file}" ]]; then
+                found=1
+            fi
+        done
+        if [[ -z "${found}" ]]; then
+            printf 'cover-merge: shard %s carries no non-empty .profraw file\n' "${shard}" >&2
+            exit 1
+        fi
+    done
+    build=(cargo llvm-cov nextest --locked --remap-path-prefix --no-report --no-tests=pass -E 'none()')
+    cargo llvm-cov clean --workspace
+    "${build[@]}" --all-features
+    "${build[@]}" --no-default-features
+    for shard in "${want[@]}"; do
+        dir="coverage-${shard}"
+        for file in "${dir}"/*.profraw; do
+            if [[ -f "${file}" && -s "${file}" ]]; then
+                cp "${file}" "${CARGO_LLVM_COV_TARGET_DIR}/${shard}-$(basename "${file}")"
+            fi
+        done
+    done
+    ignore=({{ if COV_IGNORE == "" { "" } else { "--ignore-filename-regex " + COV_IGNORE } }})
+    cargo llvm-cov report --remap-path-prefix --summary-only "${ignore[@]}"
+    cargo llvm-cov report --remap-path-prefix --fail-under-lines {{COV_MIN}} "${ignore[@]}"

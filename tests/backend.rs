@@ -155,6 +155,47 @@ fn bit_ple_plain_and_m4ri_agree() {
     }
 }
 
+/// The backend the sharded coverage gate requires, from the `GFM_REQUIRE_TIER`
+/// tier name (`crate.just`'s `TIERS` spelling).
+fn required_backend(name: &str) -> Backend {
+    match name {
+        "v4x" => Backend::V4x,
+        "v3_gfni_crypto" => Backend::V3GfniCrypto,
+        "v3" => Backend::V3,
+        "v2" => Backend::V2,
+        "scalar" => Backend::Scalar,
+        other => panic!("unknown tier name in GFM_REQUIRE_TIER: {other}"),
+    }
+}
+
+#[test]
+fn required_tier_executes() {
+    // An unsupported SIMD_BACKEND request can fall back. Check the
+    // per-field backend rather than assuming the requested tier ran.
+    let tier = match std::env::var("GFM_REQUIRE_TIER") {
+        Ok(tier) => tier,
+        Err(std::env::VarError::NotPresent) => return,
+        Err(err) => panic!("invalid GFM_REQUIRE_TIER: {err}"),
+    };
+    let expected = required_backend(&tier);
+    // fgf 4.1.0's GF(2^32) and GF(2^64) towers have no v2 or v3 row kernels.
+    let expected_wide = match expected {
+        Backend::V2 | Backend::V3 => Backend::Scalar,
+        _ => expected,
+    };
+    let check = |field: &'static str, resolved: Backend, expected: Backend| {
+        assert_eq!(
+            resolved, expected,
+            "tier capability missing: required={tier} field={field} resolved={resolved:?}"
+        );
+    };
+    check("Gf8B", backend_for::<Gf8B>(), expected);
+    check("Gf8D", backend_for::<Gf8D>(), expected);
+    check("Gf16", backend_for::<Gf16>(), expected);
+    check("Gf32", backend_for::<Gf32>(), expected_wide);
+    check("Gf64", backend_for::<Gf64>(), expected_wide);
+}
+
 #[cfg(feature = "parallel")]
 #[test]
 fn forced_parallel_row_dispatch_matches_field_kernel() {

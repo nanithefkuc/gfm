@@ -13,6 +13,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The hosted coverage gate merges native runs with Intel SDE runs that verify
+  `v4x` and `v3_gfni_crypto` execute without relying on runner CPU support.
 - **Breaking:** every stable item has one canonical module path; the crate-root
   re-exports are removed. Import `Matrix`, `ViewMut`, `Perm`, `Ple`,
   `SolveScratch`, `SmallMatrix`, `mul_into`, `mul_add`,
