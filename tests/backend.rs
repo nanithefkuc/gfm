@@ -6,14 +6,18 @@
 //! are what gfm sees. There is no second resolver to drift.
 
 use common::{Gf8B, Gf16, Gf32, Gf64};
-use fgf::{Backend, FieldBuffer, backend_for};
+use fgf::binary::{Polynomial, RS};
+use fgf::{Backend, FieldBuffer, FiniteField, backend_for};
 mod common;
 use gfm::dense::{Matrix, Ple};
 use gfm::internals::PleInternals;
 
+type Gf8D = FiniteField<2, 8, Polynomial<RS>>;
+
 #[test]
 fn reports_the_backend_the_kernels_run_on() {
     assert_eq!(backend_for::<Gf8B>(), fgf::backend_for::<Gf8B>());
+    assert_eq!(backend_for::<Gf8D>(), fgf::backend_for::<Gf8D>());
     assert_eq!(backend_for::<Gf16>(), fgf::backend_for::<Gf16>());
     assert_eq!(backend_for::<Gf32>(), fgf::backend_for::<Gf32>());
     assert_eq!(backend_for::<Gf64>(), fgf::backend_for::<Gf64>());
@@ -40,9 +44,10 @@ fn backend_fingerprint_is_stable() {
 
     writeln!(
         std::io::stderr().lock(),
-        "backend_selection requested={:?} gf8b={:?} gf16={:?} gf32={:?} gf64={:?}",
+        "backend_selection requested={:?} gf8b={:?} gf8d={:?} gf16={:?} gf32={:?} gf64={:?}",
         std::env::var("SIMD_BACKEND").ok(),
         backend_for::<Gf8B>(),
+        backend_for::<Gf8D>(),
         backend_for::<Gf16>(),
         backend_for::<Gf32>(),
         backend_for::<Gf64>(),
@@ -148,4 +153,20 @@ fn bit_ple_plain_and_m4ri_agree() {
         assert_eq!(ple.p(), reference.p(), "{label} row perm");
         assert_eq!(ple.q(), reference.q(), "{label} col perm");
     }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn forced_parallel_row_dispatch_matches_field_kernel() {
+    let src = common::noise(4096, 0x91);
+    let mut parallel = common::noise(4096, 0x92);
+    let mut serial = parallel.clone();
+    let factor = Gf8D::decode(&[0x53]);
+    fgf::ops::mul_add::<Gf8D>(&mut serial, factor, &src);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    pool.install(|| gfm::internals::row_ops::mul_add_parallel::<Gf8D>(&mut parallel, factor, &src));
+    assert_eq!(parallel, serial);
 }

@@ -41,6 +41,10 @@ macro_rules! dispatch_small_solve {
 /// Deferred rows processed per release group. A wider group amortizes one
 /// pass over every relevant pivot row's support across more rows; the
 /// accumulator stays `g`-wide either way.
+///
+/// This is a fixed structural width: it matches the `u64` bitmask width of
+/// `release_mask`, which records one seeded-lane bit per column. It is not a
+/// measured crossover and does not tune.
 const RELEASE_LANES: usize = 64;
 
 /// Inactive-ordinal sentinel for a column that is not in the dense block.
@@ -1407,8 +1411,12 @@ impl<F: FieldBuffer> Hybrid<F> {
         // The compact path covers square, full-rank blocks up to its
         // supported order, selected on the comparison recorded in
         // `BENCHMARKS.md`; the general decomposition handles wider,
-        // deficient, or rectangular blocks.
-        let use_small = F::BYTES == 1 && g <= 64 && self.basis_rows.len() == g;
+        // deficient, or rectangular blocks. The compact-block crossover is
+        // an algorithm selection measured on the octet presentations (see
+        // `BENCHMARKS.md`), gated on the exact measured types — not on
+        // `F::BYTES == 1`.
+        let use_small =
+            crate::blocking::is_measured_octet::<F>() && g <= 64 && self.basis_rows.len() == g;
         // A full-row-rank residual block *is* its own independent subset, so
         // the rank decomposition already factors exactly the rows the solve
         // needs: assembling and eliminating them a second time reproduces it

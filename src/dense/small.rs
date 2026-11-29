@@ -10,6 +10,12 @@
 //! the dense domain, beside [`Ple`](crate::dense::Ple)'s: it is retained on the
 //! comparison recorded in `BENCHMARKS.md`, and the carve-out is stated in
 //! the crate's `AGENTS.md`.
+//!
+//! The compact one-byte shadow path (`one_byte` storage and
+//! [`Self::solve_one_byte`]) applies only to the measured octet
+//! presentations — GF(2^8) over AES `0x11B` and RS `0x11D`. Every other
+//! `FieldBuffer`, including one-byte prime residues, Normal/Cantor GF(2^8),
+//! and sub-octet binary fields, uses the general `Elem<F>` path.
 
 use core::fmt;
 
@@ -105,7 +111,11 @@ impl<F: FieldBuffer, const K: usize> SmallMatrix<F, K> {
             "SmallMatrix::set: index ({row}, {col}) out of bounds for {K}x{K}"
         );
         self.data[row][col] = value;
-        if F::BYTES == 1 {
+        // Presentation-dependent dispatch keys on the measured octet
+        // presentations (GF(2^8) over AES `0x11B` and RS `0x11D`), not on
+        // `F::BYTES == 1`; other one-byte presentations take the general
+        // `Elem<F>` path.
+        if crate::blocking::is_measured_octet::<F>() {
             F::encode(&mut self.one_byte[row][col..=col], value);
         }
     }
@@ -235,7 +245,10 @@ impl<F: FieldBuffer, const K: usize> SmallMatrix<F, K> {
             rhs.cols(),
             out.cols()
         );
-        if F::BYTES == 1 {
+        // The compact-block crossover is an algorithm selection measured on
+        // the octet presentations (see `BENCHMARKS.md`), gated on the exact
+        // measured types — not on `F::BYTES == 1`.
+        if crate::blocking::is_measured_octet::<F>() {
             return self.solve_one_byte(rhs, out);
         }
         let mut a = self.data;

@@ -240,4 +240,13 @@ pub mod row_ops {
     pub fn mul_add<F: FieldBuffer>(dst: &mut [u8], factor: Elem<F>, src: &[u8]) {
         crate::row_ops::mul_add::<F>(dst, factor, src);
     }
+
+    /// Accumulates `factor * src` into `dst` through the parallel chunk
+    /// splitter regardless of the serial crossover, so the crossover point
+    /// itself stays measurable.
+    #[cfg(feature = "parallel")]
+    #[allow(dead_code)] // Reached through the `internals` facade.
+    pub fn mul_add_parallel<F: FieldBuffer>(dst: &mut [u8], factor: Elem<F>, src: &[u8]) {
+        crate::row_ops::mul_add_parallel::<F>(dst, factor, src);
+    }
 }
