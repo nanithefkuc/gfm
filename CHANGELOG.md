@@ -13,8 +13,6 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- The hosted coverage gate merges native runs with Intel SDE runs that verify
-  `v4x` and `v3_gfni_crypto` execute without relying on runner CPU support.
 - **Breaking:** every stable item has one canonical module path; the crate-root
   re-exports are removed. Import `Matrix`, `ViewMut`, `Perm`, `Ple`,
   `SolveScratch`, `SmallMatrix`, `mul_into`, `mul_add`,
@@ -49,22 +47,24 @@ All notable changes to this project are documented here. The format follows
   `Hybrid::with_initial_inactive` panic with the operation name when the
   column count, payload width, inactive set, or output geometry cannot be
   represented, and a solve panics naming any unrepresentable dense work
-  matrix before writing the outputs. Inactive-block offsets beyond `u32`
-  fall back to direct row reads instead of panicking.
+  matrix before writing the outputs. Inactive-block offsets beyond 4 GiB no
+  longer panic during back-substitution.
   [#19](https://github.com/nanithefkuc/gfm/issues/19).
-- **Breaking:** the `backend` module and its `Backend` and `backend_for`
-  re-exports are removed; the stable API exposes no backend query. Call
-  `fgf::backend_for::<F>()` and name `fgf::Backend` directly. The public
-  `dense::layout` module and its `pitch_for` helper leave the stable surface:
-  use `gfm::dense::ALIGN` and `gfm::bits::ALIGN` for the alignment constants
-  and obtain pitch through `Matrix::pitch` or `BitMatrix::pitch`.
-  [#21](https://github.com/nanithefkuc/gfm/issues/21).
 - **Breaking:** move to `fgf = "=4.1.0"`. Bounds are `F: fgf::FieldBuffer` and
   elements are `fgf::Elem<F>`; the dense, hybrid, and incremental domains hold
   over every `FieldBuffer` presentation, including generic prime residues and
-  custom extensions. Migrate field types and imports with `fgf`'s
-  [3.x guide](https://github.com/nanithefkuc/fgf/wiki/Migrating-from-3.x), then
-  pin `gfm = "=2.0.0"` with `fgf = "=4.1.0"`.
+  custom extensions. gfm 1.0.2 pinned `fgf = "=1.2.1"`, so migration starts
+  from that pin and crosses `fgf` 2.x, 3.x, and 4.x: follow the
+  [2.x guide](https://github.com/nanithefkuc/fgf/wiki/Migrating-from-2.x) and
+  the [3.x guide](https://github.com/nanithefkuc/fgf/wiki/Migrating-from-3.x).
+  The 1.x aliases become `FiniteField` presentations: `fgf::Gf8B` is
+  `fgf::FiniteField<2, 8, fgf::binary::Polynomial<{ fgf::binary::AES }>>`,
+  `fgf::Gf8D` is
+  `fgf::FiniteField<2, 8, fgf::binary::Polynomial<{ fgf::binary::RS }>>`,
+  `fgf::Gf16` is
+  `fgf::FiniteField<2, 16, fgf::extension::Extension<fgf::binary::Rijndael16, 2>>`,
+  and `fgf::Gf32` and `fgf::Gf64` use the `Rijndael32` and `Rijndael64`
+  extension presentations. Then pin `gfm = "=2.0.0"` with `fgf = "=4.1.0"`.
   [#29](https://github.com/nanithefkuc/gfm/issues/29).
 - Presentation-dependent fast paths are gated by exact field type to the
   measured presentations: dense panel blocking applies only to `Gf8B`, `Gf8D`,
@@ -73,11 +73,10 @@ All notable changes to this project are documented here. The format follows
   `FieldBuffer` — including one-byte prime residues, Normal/Cantor GF(2^8),
   and sub-octet binary fields — takes the value-correct general path.
   [#25](https://github.com/nanithefkuc/gfm/issues/25).
-- Dense panel blocking extends to order 128 on `V3GfniCrypto` and `V4x` for
-  `Gf8B`, `Gf8D`, and `Gf16`, and the GF(2) M4RI table crossover moves to
-  order 192; compact `SmallMatrix` (`K <= 64`) and 2 MiB parallel row-update
-  thresholds are retained after re-validation on `fgf = "=4.1.0"`.
-  [#25](https://github.com/nanithefkuc/gfm/issues/25).
+- Algorithm crossovers and dense blocking thresholds are re-validated on
+  `fgf = "=4.1.0"`; see the
+  [retained selections](https://github.com/nanithefkuc/gfm/blob/main/BENCHMARKS.md#retained-algorithm-selections-2026-11-29-fgf-410)
+  record. [#25](https://github.com/nanithefkuc/gfm/issues/25).
 - **Breaking:** `SmallMatrix` checks its order bound `K <= 64` at compile time
   instead of panicking at construction; move larger orders to `Ple`.
   [#16](https://github.com/nanithefkuc/gfm/issues/16).
@@ -105,15 +104,31 @@ All notable changes to this project are documented here. The format follows
   determinedness, and determined values match a dense solve, while
   undetermined columns depend on the schedule. On `Err`, outputs hold no
   valid solution. [#19](https://github.com/nanithefkuc/gfm/issues/19).
+- **Breaking:** `Ple::redecompose_scratch` is renamed `Ple::redecompose`. Drop
+  the scratch argument and adapt the closure to `&mut ViewMut`: it receives a
+  zeroed view of the decomposition's storage instead of a `Matrix`. Rename
+  call sites and fill the view. [#20](https://github.com/nanithefkuc/gfm/issues/20).
+
+### Removed
+
+- **Breaking:** the `backend` module and its `Backend` and `backend_for`
+  re-exports are removed; the stable API exposes no backend query. Call
+  `fgf::backend_for::<F>()` and name `fgf::Backend` directly. The public
+  `dense::layout` module and its `pitch_for` helper leave the stable surface:
+  use `gfm::dense::ALIGN` and `gfm::bits::ALIGN` for the alignment constants
+  and obtain pitch through `Matrix::pitch` or `BitMatrix::pitch`.
+  [#21](https://github.com/nanithefkuc/gfm/issues/21).
 - **Breaking:** `Ple::decompose` takes the matrix without a scratch argument
   and owns its workspace; the `gfm::dense::PleScratch` type is removed. Drop
   the scratch argument and type. [#20](https://github.com/nanithefkuc/gfm/issues/20).
-- **Breaking:** `Ple::redecompose_scratch` is renamed `Ple::redecompose`; its
-  closure receives a zeroed `ViewMut` instead of a `Matrix`. Rename call sites
-  and adapt the closure. [#20](https://github.com/nanithefkuc/gfm/issues/20).
 - **Breaking:** the `View` type and its operations (`Matrix::as_view`,
-  `ViewMut::as_view`, `View::split_rows`) are removed; use `ViewMut` for view
-  access. [#20](https://github.com/nanithefkuc/gfm/issues/20).
+  `Matrix::as_view_mut`, `ViewMut::as_view`, `ViewMut::pitch`,
+  `ViewMut::swap_rows`, and `View::split_rows`) are removed. Callers that
+  borrowed a standalone view on an owned matrix migrate directly to
+  `Matrix::{get, set, row, row_mut, rows, cols}`. `ViewMut` is obtained solely
+  as the callback argument of `Ple::redecompose`, exposing
+  `ViewMut::{get, set, row, row_mut, rows, cols}` inside that callback.
+  [#20](https://github.com/nanithefkuc/gfm/issues/20).
 
 ### Fixed
 
@@ -146,8 +161,8 @@ All notable changes to this project are documented here. The format follows
   [#22](https://github.com/nanithefkuc/gfm/issues/22).
 - `Hybrid::extend_equations` names itself on malformed input and does not
   retain a partial batch. [#22](https://github.com/nanithefkuc/gfm/issues/22).
-- `Hybrid`'s column index addresses arena offsets and lengths as `usize`, so a
-  support that grows past `u32::MAX` arena positions no longer wraps.
+- `Hybrid` no longer wraps its column index for a support larger than
+  `u32::MAX` arena positions.
   [#19](https://github.com/nanithefkuc/gfm/issues/19).
 - `Echelon::newly_recovered_columns` and `newly_recovered` document
   `absorb_unit` as a clearing call, and the packed-packet methods point at the

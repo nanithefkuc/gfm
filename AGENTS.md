@@ -57,7 +57,7 @@ Crate-specific values and recipes belong in `crate.just`.
 - `fgf` defines `inv(0) == 0`; test pivots explicitly rather than inferring
   singularity from division.
 - Dense storage has a 32-byte-aligned base, pitch divisible by 32, and zero
-  padding. Bit storage follows `fgf::bits`'s LSB-first layout with pitch
+  padding. Bit storage follows `fgf::ops::bits`'s LSB-first layout with pitch
   divisible by 64. These are type invariants, not caller cleanup duties.
 - Logical row swaps update the row map. Physical compaction remains explicit.
 - Reusable factorization and mutable execution scratch remain distinct.
@@ -234,8 +234,9 @@ every library line counts toward the coverage gate.
 
 ## Benchmarks
 
-Use CPU 3 on the Intel Core Ultra 7 258V and CPU 8 on the Core i7-12700K
-available as SSH alias `suisei-cachy`. Verify actual process affinity. Do not
+Use CPU 3 on the Intel Core Ultra 7 258V, CPU 8 on the Core i7-12700K
+available as SSH alias `suisei-cachy`, and CPU 3 on the isolated `zbox` host
+(Intel Core i5-1135G7, `V4x` AVX-512). Verify actual process affinity. Do not
 constrain a multiworker scaling experiment to one CPU; record worker placement
 separately from the serial campaign.
 

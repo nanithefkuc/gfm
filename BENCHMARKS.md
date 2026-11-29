@@ -40,9 +40,8 @@ matrix cloning and a fresh decomposition, reusing output and scratch.
 
 ### Full-rank (2026-11-29)
 
-Square matrices, including input cloning and result drop, with reused
-scratch. Each fixture is a verified full-rank unit-lower times unit-upper
-product.
+Square matrices, including input cloning and result drop. Each fixture is a
+verified full-rank unit-lower times unit-upper product.
 
 | Order | `Gf8B` (µs) | `Gf8D` (µs) | `Gf16` (µs) |
 | --- | --- | --- | --- |
@@ -84,7 +83,7 @@ of the input and is not constrained.
 
 Full-rank square coefficients, 1024 right-hand-side columns. Each call
 includes preparation — `SmallMatrix::from_matrix` or `Ple::decompose` — and
-the solve; outputs are preallocated and PLE scratch is reused. `SmallMatrix`
+the solve; outputs are preallocated and `SolveScratch` is reused. `SmallMatrix`
 and the `Hybrid` compact-block path apply only to the measured octet
 presentations (`Gf8B`, `Gf8D`).
 
@@ -147,10 +146,9 @@ this public record by policy; their reproduction commands appear under
 ### `SmallMatrix` and `Hybrid::use_small`
 
 The `SmallMatrix` versus `Ple` table above covers orders 4 through 64 for
-both measured octet presentations on both hosts. `SmallMatrix` is lower at
-every measured order, and the compact path is restricted to `K <= 64` and
-`is_measured_octet::<F>()`; every other presentation takes the general
-decomposition.
+both measured octet presentations on both hosts. The compact path is
+restricted to `K <= 64` and `is_measured_octet::<F>()`; every other
+presentation takes the general decomposition.
 
 ## Rank against computer-algebra libraries (2026-09-20)
 

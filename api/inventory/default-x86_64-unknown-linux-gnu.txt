@@ -93,7 +93,6 @@ impl<F: fgf::field::FieldBuffer> gfm::dense::Matrix<F>
 impl<F: fgf::field::FieldBuffer> gfm::dense::Matrix<F>
 pub fn gfm::dense::Matrix<F>::apply_row_perm(&mut self, &gfm::dense::Perm)
 pub fn gfm::dense::Matrix<F>::apply_row_perm_inv(&mut self, &gfm::dense::Perm)
-pub fn gfm::dense::Matrix<F>::as_view_mut(&mut self) -> gfm::dense::ViewMut<'_, F>
 pub const fn gfm::dense::Matrix<F>::cols(&self) -> usize
 pub fn gfm::dense::Matrix<F>::compact_rows(&mut self)
 pub fn gfm::dense::Matrix<F>::from_rows(usize, usize, &[u8]) -> core::result::Result<Self, gfm::CapacityError>

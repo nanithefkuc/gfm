@@ -94,17 +94,23 @@ fn steady_state_ops_do_not_allocate() {
         }
     }
     let mut probe: Vec<usize> = (0..rows).collect();
+    // `ViewMut` is reachable only through the `Ple::redecompose` callback.
+    // Warm the fill path so the counted interval sees no first-touch cost.
+    let mut view_owner = Ple::decompose(Matrix::<Gf8B>::zeros(rows, 100).unwrap());
+    view_owner.redecompose(|view| {
+        view.set(5, 6, Elem::<Gf8B>::from_raw(0x5A));
+        black_box(view.get(5, 6));
+    });
 
     let start = alloc_count();
 
     // The measured section: every non-constructor container operation.
-    {
-        let mut v = m.as_view_mut();
-        v.set(5, 6, Elem::<Gf8B>::from_raw(0x5A));
-        black_box(v.get(5, 6));
-        black_box(v.row(7));
-        black_box(v.row_mut(8));
-    }
+    view_owner.redecompose(|view| {
+        view.set(5, 6, Elem::<Gf8B>::from_raw(0x5A));
+        black_box(view.get(5, 6));
+        black_box(view.row(7));
+        black_box(view.row_mut(8));
+    });
     m.swap_rows(0, 36);
     m.apply_row_perm(&p);
     m.compact_rows();

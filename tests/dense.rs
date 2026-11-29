@@ -747,8 +747,10 @@ fn upper_solve_rejects_a_zero_diagonal() {
 #[test]
 #[should_panic(expected = "ViewMut::get")]
 fn view_rejects_an_out_of_range_index() {
-    let mut matrix = Matrix::<Gf8B>::zeros(1, 1).unwrap();
-    let _ = matrix.as_view_mut().get(0, 1);
+    let mut ple = Ple::decompose(Matrix::<Gf8B>::zeros(1, 1).unwrap());
+    ple.redecompose(|view| {
+        let _ = view.get(0, 1);
+    });
 }
 
 #[test]

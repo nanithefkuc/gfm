@@ -22,14 +22,13 @@ dense residual blocks for the matrix layer underneath erasure coding.
 | Two storage domains | Packed field-element matrices and bit-packed GF(2) matrices. |
 | Streaming equations | An echelon accumulator reports innovative, dependent, and inconsistent equations. |
 | Hybrid solving | Sparse binary and field-valued equations, initial inactive columns, and deferred dense rows. |
-| Reusable workspace | Caller-owned decomposition and solve scratch, plus fixed-shape refactorization. |
+| Reusable workspace | `SolveScratch` for repeated `solve_into`, `bits::PleScratch` for bit decomposition, and fixed-shape refactorization. |
 | Runtime SIMD | Row operations use `fgf`'s selected field kernels. |
 | Portable builds | `no_std` with `alloc`; no architecture-specific compiler flags required. |
 
 `gfm` is a solver, not a codec. It owns matrix layouts and composes field
 arithmetic from [`fgf`](https://github.com/nanithefkuc/fgf). Structured matrices
-such as Cauchy and Vandermonde belong to
-[`structmat`](https://github.com/nanithefkuc/structmat); polynomial-matrix
+such as Cauchy and Vandermonde belong to `structmat`; polynomial-matrix
 reduction belongs to [`polymat`](https://github.com/nanithefkuc/polymat).
 Consumers own wire formats, shards, and recovery protocols.
 
@@ -86,10 +85,10 @@ its storage for a new matrix of the same shape; its closure receives a zeroed
 
 | Surface | Contract |
 | --- | --- |
-| `dense::Matrix<F>` | Owning dense matrix of packed field elements, with borrowed `dense::ViewMut` access. |
+| `dense::Matrix<F>` | Owning dense matrix of packed field elements. |
 | `bits::BitMatrix` | Owning GF(2) matrix with one element per bit. |
 | `dense::Perm` | Index-vector permutations with application, inverse application, composition, and parity. |
-| `dense::Ple<F>` / `bits::Ple` | Rank-revealing factorization in the dense or bit-packed storage domain. |
+| `dense::Ple<F>` / `bits::Ple` | Rank-revealing factorization in the dense or bit-packed storage domain; `dense::Ple::redecompose` hands its fill closure a shape-preserving `dense::ViewMut`. |
 | `dense::SmallMatrix<F, K>` | Compact square matrices within the documented order bound. |
 | `dense::solve_lower_unit_assign` / `dense::solve_upper_assign` | Triangular solves in place, with the destination first. |
 | `dense::mul_into` / `dense::mul_add` | Matrix multiplication into an output or accumulated into it. |
@@ -105,8 +104,10 @@ Matrix and echelon constructors return `CapacityError` when the requested
 geometry cannot be represented. A malformed operand shape panics naming
 the operation.
 
-The [dense module](src/dense.rs) defines the field-element matrix API; the
-[bits module](src/bits.rs) provides the GF(2) counterpart.
+The [dense module](https://docs.rs/gfm/2.0.0/gfm/dense/index.html) defines the
+field-element matrix API; the
+[bits module](https://docs.rs/gfm/2.0.0/gfm/bits/index.html) provides the GF(2)
+counterpart.
 
 ## Streaming and sparse systems
 
@@ -129,8 +130,9 @@ A graph crate or codec feeds its own equation store through
 `solve_into` re-analyzes the system; `replace_rhs` and `resolve_into` explicitly
 reuse coefficient analysis for changed payloads.
 
-The [incremental module](src/incremental.rs) and [hybrid module](src/hybrid.rs)
-define input validation, storage reuse, and solution access.
+The [incremental module](https://docs.rs/gfm/2.0.0/gfm/incremental/index.html)
+and [hybrid module](https://docs.rs/gfm/2.0.0/gfm/hybrid/index.html) define
+input validation, storage reuse, and solution access.
 
 ## Features
 

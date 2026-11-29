@@ -8,7 +8,6 @@ license = "MIT"
 description = "Dense, bit-packed, and hybrid sparse/dense linear algebra over finite fields."
 repository = "https://github.com/nanithefkuc/gfm"
 readme = "README.md"
-homepage = "https://github.com/nanithefkuc/gfm"
 categories = ["algorithms", "mathematics", "no-std"]
 keywords = ["galois", "finite-field", "matrix", "linear-algebra", "simd"]
 # Package the library, tests, benchmarks, and user-facing release documents.
@@ -123,8 +122,9 @@ lto = "thin"
 codegen-units = 1
 
 [package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
+# Stable docs cover the default surface plus the opt-in parallel and AVX-512
+# features. `internals` is not a compatibility promise and stays unpublished.
+features = ["parallel", "simd512"]
 
 # Release codegen a profiler can attribute: opt-level 3 with full debug info
 # and no symbol stripping. Frame pointers come from RUSTFLAGS in `just

@@ -15,8 +15,10 @@
 //!    pivot rows, in reverse pivot order.
 //!
 //! Correctness does not rest on the schedule: every stage is exact Gaussian
-//! elimination, so the result equals a full dense `Ple` over the same system.
-//! The schedule only sets how large the dense block grows.
+//! elimination. `Hybrid` agrees with a dense `Ple` on rank, consistency,
+//! determinedness, and determined values; undetermined columns hold a
+//! schedule-dependent particular solution. The schedule sets how large the
+//! dense block grows.
 
 use alloc::vec;
 use alloc::vec::Vec;
