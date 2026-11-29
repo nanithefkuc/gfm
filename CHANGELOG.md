@@ -64,6 +64,18 @@ All notable changes to this project are documented here. The format follows
   [3.x guide](https://github.com/nanithefkuc/fgf/wiki/Migrating-from-3.x), then
   pin `gfm = "=2.0.0"` with `fgf = "=4.1.0"`.
   [#29](https://github.com/nanithefkuc/gfm/issues/29).
+- Presentation-dependent fast paths are gated by exact field type to the
+  measured presentations: dense panel blocking applies only to `Gf8B`, `Gf8D`,
+  and `Gf16` on `V3GfniCrypto` and `V4x`, and the compact `SmallMatrix` and
+  `Hybrid` octet fast paths apply only to `Gf8B` and `Gf8D`. Every other
+  `FieldBuffer` — including one-byte prime residues, Normal/Cantor GF(2^8),
+  and sub-octet binary fields — takes the value-correct general path.
+  [#25](https://github.com/nanithefkuc/gfm/issues/25).
+- Dense panel blocking extends to order 128 on `V3GfniCrypto` and `V4x` for
+  `Gf8B`, `Gf8D`, and `Gf16`, and the GF(2) M4RI table crossover moves to
+  order 192; compact `SmallMatrix` (`K <= 64`) and 2 MiB parallel row-update
+  thresholds are retained after re-validation on `fgf = "=4.1.0"`.
+  [#25](https://github.com/nanithefkuc/gfm/issues/25).
 - **Breaking:** `SmallMatrix` checks its order bound `K <= 64` at compile time
   instead of panicking at construction; move larger orders to `Ple`.
   [#16](https://github.com/nanithefkuc/gfm/issues/16).

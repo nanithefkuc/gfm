@@ -12,7 +12,7 @@
 mod common;
 
 use common::draw;
-use common::{Gf8B, Gf16};
+use common::{Gf8B, Gf8D, Gf16};
 use fgf::{Elem, FieldBuffer, FieldElem};
 use gfm::InconsistentError;
 use gfm::dense::{Matrix, Ple, SolveScratch};
@@ -1793,4 +1793,110 @@ fn solution_is_determined_rejects_an_out_of_range_column() {
     }
     let solution = solver.solve().unwrap();
     let _ = solution.is_determined(2);
+}
+
+// Presentation-dependent dispatch: the compact dense-block path applies to
+// the measured octet presentations only (GF(2^8) over AES `0x11B` and RS
+// `0x11D`); prime residues, Normal-ordered GF(2^8), and sub-octet binary
+// fields take the general decomposition. All agree with a dense `Ple`.
+
+type Residue8 = fgf::FiniteField<251, 1>;
+type NormalGf8 = fgf::FiniteField<2, 8, fgf::binary::Normal<{ fgf::binary::AES }, 0x20>>;
+type Gf4Poly13 = fgf::FiniteField<2, 4, fgf::binary::Polynomial<0x13>>;
+
+/// A dense-band system over `F`: LT-degree binary rows over the leading
+/// columns plus `band` dense field rows over all columns, with the trailing
+/// `band` columns pre-inactivated — the shape that selects the compact
+/// dense-block path on the measured octet presentations.
+fn dense_band_system_over<F: FieldBuffer>(
+    n: usize,
+    band: usize,
+    seed: u64,
+) -> (System<F>, Vec<u32>) {
+    let mut state = seed | 1;
+    let x = random_solution::<F>(n, 2, seed ^ 0xB4);
+    let mut sys = System::<F>::new(n, 2);
+    for _ in 0..(n + 4) {
+        let w = 1 + draw(&mut state, 4);
+        let sup = support(n - band, w, &mut state);
+        sys.push_consistent(sup.clone(), vec![Elem::<F>::ONE; sup.len()], &x);
+    }
+    for _ in 0..band {
+        let sup: Vec<u32> = (0..n as u32).collect();
+        let coeffs: Vec<_> = (0..n)
+            .map(|_| {
+                loop {
+                    let candidate = F::decode(
+                        &draw(&mut state, u64::MAX as usize).to_le_bytes()
+                            [..<F as FieldBuffer>::BYTES],
+                    );
+                    if !candidate.is_zero() {
+                        return candidate;
+                    }
+                }
+            })
+            .collect();
+        sys.push_consistent(sup, coeffs, &x);
+    }
+    let initial: Vec<u32> = ((n - band)..n).map(|c| c as u32).collect();
+    (sys, initial)
+}
+
+#[test]
+fn dense_band_matches_ple_across_presentations() {
+    for seed in 0..12u64 {
+        let mut st = 0xB4B4_0000 ^ seed;
+        let n = 24 + draw(&mut st, 24);
+        let band = 8;
+        for check in [
+            // The measured octet presentations take the compact path.
+            "gf8b", "gf8d",
+            // Every other presentation takes the general decomposition.
+            "residue8", "normal8", "gf4",
+        ] {
+            macro_rules! check_band {
+                ($f:ty) => {{
+                    let (sys, initial) = dense_band_system_over::<$f>(n, band, 0x0F_5EED ^ seed);
+                    assert_matches_ple_with(&sys, &initial);
+                    let eager = sys.build_hybrid_with(&initial).solve().unwrap();
+                    let mut hybrid =
+                        Hybrid::<$f>::with_initial_inactive(sys.n, sys.sym_len(), &initial);
+                    let defer_from = sys.rows.len() - band;
+                    for (index, (sup, coeffs, rhs)) in sys.rows.iter().enumerate() {
+                        if index >= defer_from {
+                            hybrid.push_deferred_field_row(sup, coeffs, rhs);
+                        } else if coeffs.iter().all(|c| c.is_one()) {
+                            hybrid.push_binary_row(sup, rhs);
+                        } else {
+                            hybrid.push_field_row(sup, coeffs, rhs);
+                        }
+                    }
+                    let deferred = hybrid.solve().unwrap();
+                    assert_eq!(eager.rank(), deferred.rank(), "{check} rank seed {seed}");
+                    for column in 0..n {
+                        assert_eq!(
+                            eager.is_determined(column),
+                            deferred.is_determined(column),
+                            "{check} determined {column} seed {seed}"
+                        );
+                        if eager.is_determined(column) {
+                            assert_eq!(
+                                eager.value(column),
+                                deferred.value(column),
+                                "{check} col {column} seed {seed}"
+                            );
+                        }
+                    }
+                }};
+            }
+            match check {
+                "gf8b" => check_band!(Gf8B),
+                "gf8d" => check_band!(Gf8D),
+                "residue8" => check_band!(Residue8),
+                "normal8" => check_band!(NormalGf8),
+                "gf4" => check_band!(Gf4Poly13),
+                _ => unreachable!(),
+            }
+        }
+    }
 }

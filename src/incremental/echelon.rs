@@ -28,6 +28,10 @@ use crate::CapacityError;
 use crate::dense::Matrix;
 use crate::incremental::Innovation;
 
+/// Fixed stack capacity for the gather of pivot-row coefficients and
+/// sources during back-substitution. This is a structural bound on the
+/// stack array size, not a measured crossover; systems wider than it apply
+/// their right-hand-side updates one at a time instead of gathering.
 const STACK_GATHER: usize = 64;
 #[inline]
 fn mul_add_coefficients<F: FieldBuffer>(dst: &mut [u8], factor: Elem<F>, src: &[u8]) {

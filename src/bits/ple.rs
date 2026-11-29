@@ -20,12 +20,22 @@ use crate::bits::BitMatrix;
 use crate::dense::Perm;
 
 /// A slab of pivots forms one M4RI combination table, amortizing the
-/// trailing update over the slab. The plain update reads its per-row
-/// selector in one masked byte-window load through `fgf::ops::bits::XorRange`,
-/// which places the crossover at [`M4RI_CROSSOVER`]; the boundary
-/// measurements are recorded in `BENCHMARKS.md`.
+/// trailing update over the slab.
+///
+/// Tuned geometry: the width matches the plain update's one-byte selector
+/// window. The retained selection under "Retained algorithm selections" in
+/// `BENCHMARKS.md` holds it fixed for both bulk modes; no width sweep is
+/// recorded.
 const SLAB_WIDTH: usize = 8;
-const M4RI_CROSSOVER: usize = 224;
+
+/// The order at which the bit decomposition switches the trailing update
+/// from the plain masked range XOR to the M4RI combination table.
+///
+/// An algorithm crossover: the plain update reads its per-row selector in
+/// one masked byte-window load through `fgf::ops::bits::XorRange`. The
+/// retained threshold and its reproduction command are recorded under
+/// "Retained algorithm selections" in `BENCHMARKS.md`.
+const M4RI_CROSSOVER: usize = 192;
 
 /// A rank-revealing `P·A·Q = L·U` decomposition over GF(2).
 ///

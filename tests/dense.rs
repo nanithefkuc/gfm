@@ -8,7 +8,7 @@ mod oracles;
 
 use common::{FanPaar32, Gf8B, Gf16, Gf64};
 use common::{all_images, draw, noise, perm_from_image, sample_dims};
-use fgf::{Elem, FieldBuffer};
+use fgf::{Elem, FieldBuffer, FieldElem};
 use gfm::CapacityError;
 use gfm::dense::{ALIGN, Matrix, Perm, Ple, SmallMatrix, SolveScratch};
 use gfm::internals::MatrixInternals;
@@ -931,4 +931,88 @@ fn upper_solve_zero_diagonal_leaves_the_rhs_untouched() {
     }));
     assert!(result.is_err(), "a zero diagonal must panic");
     assert_eq!(b, before, "the destination changed before the panic");
+}
+
+// Presentation-dependent dispatch: the compact one-byte shadow path is
+// limited to the measured octet presentations (GF(2^8) over AES `0x11B`
+// and RS `0x11D`); every other one-byte presentation — prime residues,
+// Normal-ordered GF(2^8), sub-octet binary fields — takes the general
+// `Elem<F>` path. All of them must agree with `Ple`.
+
+type Residue8 = fgf::FiniteField<251, 1>;
+type NormalGf8 = fgf::FiniteField<2, 8, fgf::binary::Normal<{ fgf::binary::AES }, 0x20>>;
+type Gf4Poly13 = fgf::FiniteField<2, 4, fgf::binary::Polynomial<0x13>>;
+
+fn random_elem<F: fgf::FieldBuffer>(state: &mut u64) -> Elem<F> {
+    let bytes = draw(state, u64::MAX as usize).to_le_bytes();
+    F::decode(&bytes[..F::BYTES])
+}
+
+/// A full-rank `K × K` unit-lower times unit-upper product.
+#[allow(clippy::needless_range_loop)]
+fn full_rank_square<F: fgf::FieldBuffer, const K: usize>(seed: u64) -> Matrix<F> {
+    let mut state = seed | 1;
+    let mut lower = [[Elem::<F>::ZERO; K]; K];
+    let mut upper = lower;
+    for row in 0..K {
+        lower[row][row] = Elem::<F>::ONE;
+        upper[row][row] = Elem::<F>::ONE;
+        for col in 0..row {
+            lower[row][col] = random_elem::<F>(&mut state);
+        }
+        for col in (row + 1)..K {
+            upper[row][col] = random_elem::<F>(&mut state);
+        }
+    }
+    let mut matrix = Matrix::<F>::zeros(K, K).unwrap();
+    for row in 0..K {
+        for col in 0..K {
+            let mut value = Elem::<F>::ZERO;
+            for term in 0..K {
+                value = value.add(lower[row][term].mul(upper[term][col]));
+            }
+            matrix.set(row, col, value);
+        }
+    }
+    matrix
+}
+
+fn check_small_solve_over<F: fgf::FieldBuffer, const K: usize>(seed: u64) {
+    let matrix = full_rank_square::<F, K>(seed);
+    let rhs_bytes = noise(K * 3 * F::BYTES, 0x0052 ^ K as u64 ^ seed);
+    let rhs = Matrix::<F>::from_rows(K, 3, &rhs_bytes).unwrap();
+    let small = SmallMatrix::<F, K>::from_matrix(&matrix);
+    assert_eq!(small.rank(), K, "fixture must be full rank");
+    let mut small_out = Matrix::<F>::zeros(K, 3).unwrap();
+    small.solve_into(&rhs, &mut small_out).unwrap();
+    let ple = Ple::decompose(matrix);
+    let mut ple_out = Matrix::<F>::zeros(K, 3).unwrap();
+    ple.solve_into(&rhs, &mut ple_out, &mut SolveScratch::new())
+        .unwrap();
+    assert_eq!(small_out, ple_out, "solution mismatch at K={K}");
+}
+
+fn check_small_rank_over<F: fgf::FieldBuffer, const K: usize>(seed: u64) {
+    let mut matrix = full_rank_square::<F, K>(seed);
+    for col in 0..K {
+        matrix.set(K - 1, col, Elem::<F>::ZERO);
+    }
+    for row in 0..K {
+        matrix.set(row, K - 1, Elem::<F>::ZERO);
+    }
+    let small = SmallMatrix::<F, K>::from_matrix(&matrix);
+    let expected = Ple::decompose(matrix).rank();
+    assert_eq!(small.rank(), expected, "rank mismatch at K={K}");
+}
+
+#[test]
+fn small_matrix_matches_ple_across_presentations() {
+    check_small_solve_over::<common::Gf8D, 13>(0x1D01);
+    check_small_solve_over::<Residue8, 13>(0x1D02);
+    check_small_solve_over::<NormalGf8, 13>(0x1D03);
+    check_small_solve_over::<Gf4Poly13, 13>(0x1D04);
+    check_small_rank_over::<common::Gf8D, 17>(0x1D11);
+    check_small_rank_over::<Residue8, 17>(0x1D12);
+    check_small_rank_over::<NormalGf8, 17>(0x1D13);
+    check_small_rank_over::<Gf4Poly13, 17>(0x1D14);
 }

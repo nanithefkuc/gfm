@@ -8,8 +8,9 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use fgf::{Elem, FieldBuffer};
+use fgf::{Elem, FieldBuffer, FieldElem};
 type Gf8B = fgf::FiniteField<2, 8, fgf::binary::Polynomial<{ fgf::binary::AES }>>;
+type Gf8D = fgf::FiniteField<2, 8, fgf::binary::Polynomial<{ fgf::binary::RS }>>;
 use gfm::hybrid::Hybrid;
 
 const DEGREE_THRESHOLDS: [u32; 31] = [
@@ -52,11 +53,16 @@ fn support(columns: usize, weight: usize, state: &mut u64) -> Vec<u32> {
 /// overhead, optionally a dense `band`-row HDPC-style field block over
 /// every column (coefficient powers of alpha), with the trailing `band`
 /// columns pre-inactivated as RaptorQ PI columns.
-fn system(columns: usize, band: usize, symbol_bytes: usize, defer_band: bool) -> Hybrid<Gf8B> {
+fn system<F: FieldBuffer>(
+    columns: usize,
+    band: usize,
+    symbol_bytes: usize,
+    defer_band: bool,
+) -> Hybrid<F> {
     let mut state = 0x6330_5CA1u64;
     let overhead = (columns as f64).sqrt().ceil() as usize + 8;
     let initial: Vec<u32> = ((columns - band)..columns).map(|c| c as u32).collect();
-    let mut hybrid = Hybrid::<Gf8B>::with_initial_inactive(columns, symbol_bytes, &initial);
+    let mut hybrid = Hybrid::<F>::with_initial_inactive(columns, symbol_bytes, &initial);
     let zero_rhs = vec![0u8; symbol_bytes];
     for _ in 0..(columns + overhead) {
         let row_support = support(
@@ -67,8 +73,11 @@ fn system(columns: usize, band: usize, symbol_bytes: usize, defer_band: bool) ->
         hybrid.push_binary_row(&row_support, &zero_rhs);
     }
     if band > 0 {
-        let alpha = <Gf8B as FieldBuffer>::decode(&[2]);
-        let mut coefficient = Elem::<Gf8B>::ONE;
+        // The integer two is a valid nonzero element in every binary field;
+        // in the RS presentation `0x11D` it is primitive, so the band rows
+        // sweep the whole field.
+        let alpha = <F as FieldBuffer>::decode(&[2]);
+        let mut coefficient = Elem::<F>::ONE;
         let coeffs: Vec<_> = (0..columns)
             .map(|_| {
                 let c = coefficient;
@@ -88,53 +97,86 @@ fn system(columns: usize, band: usize, symbol_bytes: usize, defer_band: bool) ->
     hybrid
 }
 
-fn solve(hybrid: &mut Hybrid<Gf8B>, columns: usize, symbol_bytes: usize) {
-    let mut values = gfm::dense::Matrix::<Gf8B>::zeros(columns, symbol_bytes).unwrap();
+fn solve<F: FieldBuffer>(hybrid: &mut Hybrid<F>, columns: usize, symbol_bytes: usize) {
+    let mut values = gfm::dense::Matrix::<F>::zeros(columns, symbol_bytes).unwrap();
     let mut determined = vec![false; columns];
     let rank = hybrid.solve_into(&mut values, &mut determined).unwrap();
     black_box((rank, &values, &determined));
 }
 
-fn rfc_scale(c: &mut Criterion) {
-    let mut group = c.benchmark_group("rfc_scale");
+fn bench_rfc_scale<F: FieldBuffer>(c: &mut Criterion, group_name: &str) {
+    let mut group = c.benchmark_group(group_name);
     group.sample_size(10);
     group.warm_up_time(Duration::from_millis(1));
-    for &columns in &[1_000usize, 5_000, 10_000, 20_000] {
-        let hybrid = RefCell::new(system(columns, 0, 64, false));
-        group.bench_with_input(
-            BenchmarkId::new("lt_only", columns),
-            &hybrid,
-            |b, hybrid| {
-                b.iter_custom(|iters| {
-                    let start = Instant::now();
-                    for _ in 0..iters {
-                        solve(&mut hybrid.borrow_mut(), columns, 64);
-                    }
-                    start.elapsed()
-                })
-            },
-        );
-    }
-    for &columns in &[500usize, 1_000, 2_000, 4_000] {
-        let band = 8 + columns / 20;
-        for (name, defer_band) in [("lt_hdpc_eager", false), ("lt_hdpc_deferred", true)] {
-            let hybrid = RefCell::new(system(columns, band, 64, defer_band));
-            group.bench_with_input(BenchmarkId::new(name, columns), &hybrid, |b, hybrid| {
-                b.iter_custom(|iters| {
-                    let start = Instant::now();
-                    for _ in 0..iters {
-                        solve(&mut hybrid.borrow_mut(), columns, 64);
-                    }
-                    start.elapsed()
-                })
-            });
+    let lt_only = |group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>| {
+        for &columns in &[1_000usize, 5_000, 10_000, 20_000] {
+            let hybrid = RefCell::new(system::<F>(columns, 0, 64, false));
+            group.bench_with_input(
+                BenchmarkId::new("lt_only", columns),
+                &hybrid,
+                |b, hybrid| {
+                    b.iter_custom(|iters| {
+                        let start = Instant::now();
+                        for _ in 0..iters {
+                            solve(&mut hybrid.borrow_mut(), columns, 64);
+                        }
+                        start.elapsed()
+                    })
+                },
+            );
         }
-    }
-    // The deferred shape stays tractable at the RFC 6330 maximum.
+    };
+    // The eager and deferred pairs share one closure so the two arms of a
+    // pair can never drift into different IDs or different bands.
+    let lt_hdpc_pairs = |group: &mut criterion::BenchmarkGroup<
+        '_,
+        criterion::measurement::WallTime,
+    >| {
+        for &columns in &[500usize, 1_000, 2_000, 4_000] {
+            let band = 8 + columns / 20;
+            for (name, defer_band) in [("lt_hdpc_eager", false), ("lt_hdpc_deferred", true)] {
+                let hybrid = RefCell::new(system::<F>(columns, band, 64, defer_band));
+                group.bench_with_input(BenchmarkId::new(name, columns), &hybrid, |b, hybrid| {
+                    b.iter_custom(|iters| {
+                        let start = Instant::now();
+                        for _ in 0..iters {
+                            solve(&mut hybrid.borrow_mut(), columns, 64);
+                        }
+                        start.elapsed()
+                    })
+                });
+            }
+        }
+    };
+    // The deferred shape at the RFC 6330 maximum, both with the shaped band
+    // (`8 + columns / 20`) and with a fixed 108-row band; the two bands are
+    // distinct IDs.
+    let lt_hdpc_max =
+        |group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>| {
+            let columns = 56_403usize;
+            for (name, band) in [
+                ("lt_hdpc_deferred_b108", 108usize),
+                ("lt_hdpc_deferred", 8 + columns / 20),
+            ] {
+                let hybrid = RefCell::new(system::<F>(columns, band, 64, true));
+                group.bench_with_input(BenchmarkId::new(name, columns), &hybrid, |b, hybrid| {
+                    b.iter_custom(|iters| {
+                        let start = Instant::now();
+                        for _ in 0..iters {
+                            solve(&mut hybrid.borrow_mut(), columns, 64);
+                        }
+                        start.elapsed()
+                    })
+                });
+            }
+        };
+    lt_only(&mut group);
+    lt_hdpc_pairs(&mut group);
+    // The shaped band stays tractable further up the scale.
     {
-        let columns = 56_403usize;
-        let band = 108;
-        let hybrid = RefCell::new(system(columns, band, 64, true));
+        let columns = 20_000usize;
+        let band = 8 + columns / 20;
+        let hybrid = RefCell::new(system::<F>(columns, band, 64, true));
         group.bench_with_input(
             BenchmarkId::new("lt_hdpc_deferred", columns),
             &hybrid,
@@ -149,38 +191,13 @@ fn rfc_scale(c: &mut Criterion) {
             },
         );
     }
-    for &(columns, defer_band) in &[
-        (500usize, true),
-        (1_000, true),
-        (2_000, true),
-        (4_000, true),
-        (20_000, true),
-        (56_403, true),
-    ] {
-        let band = 8 + columns / 20;
-        let hybrid = RefCell::new(system(columns, band, 64, defer_band));
-        group.bench_with_input(
-            BenchmarkId::new(
-                if defer_band {
-                    "lt_hdpc_deferred"
-                } else {
-                    "lt_hdpc_eager"
-                },
-                columns,
-            ),
-            &hybrid,
-            |b, hybrid| {
-                b.iter_custom(|iters| {
-                    let start = Instant::now();
-                    for _ in 0..iters {
-                        solve(&mut hybrid.borrow_mut(), columns, 64);
-                    }
-                    start.elapsed()
-                })
-            },
-        );
-    }
+    lt_hdpc_max(&mut group);
     group.finish();
+}
+
+fn rfc_scale(c: &mut Criterion) {
+    bench_rfc_scale::<Gf8B>(c, "rfc_scale_gf8b");
+    bench_rfc_scale::<Gf8D>(c, "rfc_scale_gf8d");
 }
 
 criterion_group!(benches, rfc_scale);

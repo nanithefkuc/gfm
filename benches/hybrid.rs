@@ -5,8 +5,9 @@ use core::hint::black_box;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use fgf::Elem;
+use fgf::{Elem, FieldBuffer};
 type Gf8B = fgf::FiniteField<2, 8, fgf::binary::Polynomial<{ fgf::binary::AES }>>;
+type Gf8D = fgf::FiniteField<2, 8, fgf::binary::Polynomial<{ fgf::binary::RS }>>;
 use gfm::dense::{Matrix, Ple, SolveScratch};
 use gfm::hybrid::Hybrid;
 
@@ -46,13 +47,16 @@ fn support(columns: usize, weight: usize, state: &mut u64) -> Vec<u32> {
     result
 }
 
-fn system(columns: usize, symbol_bytes: usize) -> (Hybrid<Gf8B>, Matrix<Gf8B>, Matrix<Gf8B>) {
+fn system<F: FieldBuffer>(
+    columns: usize,
+    symbol_bytes: usize,
+) -> (Hybrid<F>, Matrix<F>, Matrix<F>) {
     let mut state = 0x6330_1000;
     let overhead = (columns as f64).sqrt().ceil() as usize + 8;
     let rows = columns + overhead;
-    let mut hybrid = Hybrid::<Gf8B>::new(columns, symbol_bytes);
-    let mut dense = Matrix::<Gf8B>::zeros(rows, columns).unwrap();
-    let rhs = Matrix::<Gf8B>::zeros(rows, symbol_bytes).unwrap();
+    let mut hybrid = Hybrid::<F>::new(columns, symbol_bytes);
+    let mut dense = Matrix::<F>::zeros(rows, columns).unwrap();
+    let rhs = Matrix::<F>::zeros(rows, symbol_bytes).unwrap();
     let zero_rhs = vec![0; symbol_bytes];
     for row in 0..rows {
         let row_support = support(
@@ -62,26 +66,26 @@ fn system(columns: usize, symbol_bytes: usize) -> (Hybrid<Gf8B>, Matrix<Gf8B>, M
         );
         hybrid.push_binary_row(&row_support, &zero_rhs);
         for &column in &row_support {
-            dense.set(row, column as usize, Elem::<Gf8B>::ONE);
+            dense.set(row, column as usize, Elem::<F>::ONE);
         }
     }
     (hybrid, dense, rhs)
 }
 
-fn benchmark(c: &mut Criterion) {
+fn benchmark<F: FieldBuffer>(c: &mut Criterion, group_name: &str) {
     const K: usize = 1_000;
     const SYMBOL_BYTES: usize = 1_024;
-    let (mut hybrid, dense, rhs) = system(K, SYMBOL_BYTES);
-    let mut hybrid_values = Matrix::<Gf8B>::zeros(K, SYMBOL_BYTES).unwrap();
+    let (mut hybrid, dense, rhs) = system::<F>(K, SYMBOL_BYTES);
+    let mut hybrid_values = Matrix::<F>::zeros(K, SYMBOL_BYTES).unwrap();
     let mut determined = vec![false; K];
     hybrid
         .solve_into(&mut hybrid_values, &mut determined)
         .unwrap();
 
     let mut solve_scratch = SolveScratch::new();
-    let mut dense_values = Matrix::<Gf8B>::zeros(K, SYMBOL_BYTES).unwrap();
+    let mut dense_values = Matrix::<F>::zeros(K, SYMBOL_BYTES).unwrap();
 
-    let mut group = c.benchmark_group("raptorq_shaped_k1000");
+    let mut group = c.benchmark_group(group_name);
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(5));
     group.bench_function("hybrid", |b| {
@@ -104,5 +108,10 @@ fn benchmark(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, benchmark);
+fn bench(c: &mut Criterion) {
+    benchmark::<Gf8B>(c, "raptorq_shaped_k1000_gf8b");
+    benchmark::<Gf8D>(c, "raptorq_shaped_k1000_gf8d");
+}
+
+criterion_group!(benches, bench);
 criterion_main!(benches);
