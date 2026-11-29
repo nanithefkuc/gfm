@@ -41,7 +41,7 @@ same `fgf` release as the library so field types match:
 ```toml
 [dependencies]
 gfm = "=2.0.0"
-fgf = "=4.0.1"
+fgf = "=4.1.0"
 ```
 
 For portable `no_std` execution, matrix storage still requires `alloc`:
@@ -49,7 +49,7 @@ For portable `no_std` execution, matrix storage still requires `alloc`:
 ```toml
 [dependencies]
 gfm = { version = "=2.0.0", default-features = false }
-fgf = { version = "=4.0.1", default-features = false }
+fgf = { version = "=4.1.0", default-features = false }
 ```
 
 ## Quick start

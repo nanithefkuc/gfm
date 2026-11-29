@@ -19,7 +19,7 @@ API_PATHS_MODE := 'enforce'
 # `all` inventory cell.
 API_STABLE_FEATURES := 'parallel,simd,simd512,std'
 
-# Backend tiers fgf 4.0.1 routes on x86-64, strongest first. `just test-tiers`
+# Backend tiers fgf 4.1.0 routes on x86-64, strongest first. `just test-tiers`
 # and `just cover` re-run once per tier, because dispatch resolves one backend
 # per process; the runs use all features, so `simd512` makes `v4x` reachable.
 # These are requests: unsupported tiers fall back, and a run proves only the

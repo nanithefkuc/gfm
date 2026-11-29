@@ -439,7 +439,7 @@ impl<F: FieldBuffer> Echelon<F> {
         }
         // The first surviving non-pivot coefficient is the new pivot column.
         let Some(pivot) = pivot else {
-            return if crate::row_ops::is_zero::<F>(&self.scratch_rhs) {
+            return if ops::is_zero::<F>(&self.scratch_rhs) {
                 Innovation::Dependent
             } else {
                 Innovation::Inconsistent

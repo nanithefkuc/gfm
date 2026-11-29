@@ -31,12 +31,12 @@ All notable changes to this project are documented here. The format follows
   use `gfm::dense::ALIGN` and `gfm::bits::ALIGN` for the alignment constants
   and obtain pitch through `Matrix::pitch` or `BitMatrix::pitch`.
   [#21](https://github.com/nanithefkuc/gfm/issues/21).
-- **Breaking:** move to `fgf = "=4.0.1"`. Bounds are `F: fgf::FieldBuffer` and
+- **Breaking:** move to `fgf = "=4.1.0"`. Bounds are `F: fgf::FieldBuffer` and
   elements are `fgf::Elem<F>`; the dense, hybrid, and incremental domains hold
   over every `FieldBuffer` presentation, including generic prime residues and
   custom extensions. Migrate field types and imports with `fgf`'s
   [3.x guide](https://github.com/nanithefkuc/fgf/wiki/Migrating-from-3.x), then
-  pin `gfm = "=2.0.0"` with `fgf = "=4.0.1"`.
+  pin `gfm = "=2.0.0"` with `fgf = "=4.1.0"`.
   [#29](https://github.com/nanithefkuc/gfm/issues/29).
 - **Breaking:** `SmallMatrix` checks its order bound `K <= 64` at compile time
   instead of panicking at construction; move larger orders to `Ple`.

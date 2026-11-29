@@ -421,7 +421,7 @@ impl<F: FieldBuffer> PartialEq for Matrix<F> {
     fn eq(&self, other: &Self) -> bool {
         self.rows == other.rows
             && self.cols == other.cols
-            && (0..self.rows).all(|r| crate::row_ops::rows_equal::<F>(self.row(r), other.row(r)))
+            && (0..self.rows).all(|r| fgf::ops::is_equal::<F>(self.row(r), other.row(r)))
     }
 }
 
