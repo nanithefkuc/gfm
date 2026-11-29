@@ -24,6 +24,18 @@ fn lane<F: FieldBuffer>(value: Elem<F>) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn upper_solve_rejects_a_zero_alias_before_writing_the_rhs() {
+    let u = Matrix::<Small>::from_rows(2, 2, &[251, 1, 0, 2]).unwrap();
+    let mut rhs = Matrix::<Small>::from_rows(2, 1, &[7, 9]).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        gfm::dense::solve_upper_assign(&mut rhs, &u);
+    }));
+    assert!(result.is_err());
+    assert_eq!(rhs.row(0), &[7]);
+    assert_eq!(rhs.row(1), &[9]);
+}
+
 fn dense_zero_alias_is_consistent<F: FieldBuffer>(modulus: u64) {
     let zero = alias_of_zero::<F>(modulus);
     assert!(F::decode(&zero) == Elem::<F>::ZERO);

@@ -337,7 +337,7 @@ fn constructor_and_absorb_count_rhs_in_elements() {
 }
 
 #[test]
-#[should_panic(expected = "right-hand side length")]
+#[should_panic(expected = "Echelon::absorb")]
 fn absorb_rejects_a_rhs_measured_in_bytes() {
     let mut echelon = Echelon::<Gf16>::new(1, 2, EchelonMode::Forward).unwrap();
     echelon.absorb(&[0, 1], &[0, 0]);
@@ -977,7 +977,7 @@ fn wide_propagation_substitution_drives_the_kernel_directly() {
 }
 
 #[test]
-#[should_panic(expected = "is_pivot column out of range")]
+#[should_panic(expected = "Echelon::is_pivot")]
 fn is_pivot_rejects_columns_past_the_window() {
     let mut echelon = Echelon::<Gf8B>::new(3, 1, EchelonMode::PropagateUnits).unwrap();
     assert_eq!(
@@ -988,7 +988,7 @@ fn is_pivot_rejects_columns_past_the_window() {
 }
 
 #[test]
-#[should_panic(expected = "recovered_value column out of range")]
+#[should_panic(expected = "Echelon::recovered_value")]
 fn recovered_value_rejects_columns_past_the_window() {
     let echelon = Echelon::<Gf8B>::new(3, 1, EchelonMode::PropagateUnits).unwrap();
     let _ = echelon.recovered_value(3);
@@ -1001,4 +1001,86 @@ fn zero_column_accumulator_decides_by_right_hand_side() {
     assert_eq!(echelon.absorb(&[], &[1]), Innovation::Inconsistent);
     assert_eq!(echelon.rank(), 0);
     assert_eq!(echelon.recovered().count(), 0);
+}
+
+#[test]
+fn absorb_unit_on_an_occupied_column_reduces_instead_of_overwriting() {
+    let x = elems::<Gf8B>(3, 0xA11C);
+    let r1 = x[1].add(x[2]);
+
+    // The absorbed unit is the retained unit row itself: dependent.
+    let mut dependent = Echelon::<Gf8B>::new(3, 1, EchelonMode::Forward).unwrap();
+    assert_eq!(
+        dependent.absorb_unit(1, &pack::<Gf8B>(&[r1])),
+        Innovation::Innovative { pivot: 1 }
+    );
+    assert_eq!(
+        dependent.absorb_unit(1, &pack::<Gf8B>(&[r1])),
+        Innovation::Dependent
+    );
+    assert_eq!(dependent.rank(), 1);
+
+    // Same coefficients, contradictory payload: inconsistent.
+    let mut inconsistent = Echelon::<Gf8B>::new(3, 1, EchelonMode::Forward).unwrap();
+    assert_eq!(
+        inconsistent.absorb_unit(1, &pack::<Gf8B>(&[r1])),
+        Innovation::Innovative { pivot: 1 }
+    );
+    assert_eq!(
+        inconsistent.absorb_unit(1, &pack::<Gf8B>(&[r1.add(E::ONE)])),
+        Innovation::Inconsistent
+    );
+    assert_eq!(inconsistent.rank(), 1);
+
+    // The unit row reduces to a trailing entry and becomes a new pivot.
+    let mut innovative = Echelon::<Gf8B>::new(3, 1, EchelonMode::Forward).unwrap();
+    assert_eq!(
+        innovative.absorb(&[0, 1, 1], &pack::<Gf8B>(&[r1])),
+        Innovation::Innovative { pivot: 1 }
+    );
+    let r2 = x[1];
+    assert_eq!(
+        innovative.absorb_unit(1, &pack::<Gf8B>(&[r2])),
+        Innovation::Innovative { pivot: 2 }
+    );
+    assert_eq!(innovative.rank(), 2);
+    assert!(innovative.is_pivot(1) && innovative.is_pivot(2));
+    assert_eq!(
+        innovative.recovered_value(2),
+        None,
+        "a two-entry row is not a recovered unit"
+    );
+}
+
+#[test]
+fn occupied_unit_reduces_across_the_rotated_window() {
+    for mode in [EchelonMode::Forward, EchelonMode::PropagateUnits] {
+        let mut echelon = Echelon::<Gf16>::new(3, 1, mode).unwrap();
+        echelon.advance_prefix(2);
+        // Logical columns 0 and 1 straddle the end of physical storage.
+        echelon.absorb(&[1, 0, 1, 0, 0, 0], &[0x34, 0x12]);
+        echelon.absorb_unit(2, &[1, 0]);
+
+        assert_eq!(
+            echelon.absorb_unit(0, &[0x0f, 0x10]),
+            Innovation::Innovative { pivot: 1 },
+        );
+        assert_eq!(echelon.rank(), 3);
+        if mode == EchelonMode::PropagateUnits {
+            let mut recovered = echelon.newly_recovered().collect::<Vec<_>>();
+            recovered.sort_unstable_by_key(|&(column, _)| column);
+            assert_eq!(recovered, [(0, &[0x0f, 0x10][..]), (1, &[0x3b, 0x02][..])]);
+        } else {
+            assert!(echelon.newly_recovered_columns().is_empty());
+        }
+
+        assert_eq!(echelon.absorb_unit(1, &[0x3b, 0x02]), Innovation::Dependent);
+        assert!(echelon.newly_recovered_columns().is_empty());
+        assert_eq!(
+            echelon.absorb_unit(1, &[0x3a, 0x02]),
+            Innovation::Inconsistent,
+        );
+        assert!(echelon.newly_recovered_columns().is_empty());
+        assert_eq!(echelon.rank(), 3);
+    }
 }

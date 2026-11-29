@@ -3,13 +3,13 @@ pub mod gfm::bits
 pub struct gfm::bits::BitMatrix
 impl gfm::bits::BitMatrix
 impl gfm::bits::BitMatrix
-pub fn gfm::bits::BitMatrix::apply_row_perm(&mut self, &gfm::dense::Perm) -> core::result::Result<(), gfm::GeometryError>
-pub fn gfm::bits::BitMatrix::apply_row_perm_inv(&mut self, &gfm::dense::Perm) -> core::result::Result<(), gfm::GeometryError>
+pub fn gfm::bits::BitMatrix::apply_row_perm(&mut self, &gfm::dense::Perm)
+pub fn gfm::bits::BitMatrix::apply_row_perm_inv(&mut self, &gfm::dense::Perm)
 pub const fn gfm::bits::BitMatrix::cols(&self) -> usize
 pub fn gfm::bits::BitMatrix::compact_rows(&mut self)
-pub fn gfm::bits::BitMatrix::from_rows(usize, usize, &[u8]) -> core::result::Result<Self, gfm::GeometryError>
+pub fn gfm::bits::BitMatrix::from_rows(usize, usize, &[u8]) -> core::result::Result<Self, gfm::CapacityError>
 pub fn gfm::bits::BitMatrix::get(&self, usize, usize) -> bool
-pub fn gfm::bits::BitMatrix::identity(usize) -> core::result::Result<Self, gfm::GeometryError>
+pub fn gfm::bits::BitMatrix::identity(usize) -> core::result::Result<Self, gfm::CapacityError>
 pub const fn gfm::bits::BitMatrix::is_square(&self) -> bool
 pub const fn gfm::bits::BitMatrix::pitch(&self) -> usize
 pub fn gfm::bits::BitMatrix::row(&self, usize) -> &[u8]
@@ -17,7 +17,7 @@ pub const fn gfm::bits::BitMatrix::row_bytes(&self) -> usize
 pub const fn gfm::bits::BitMatrix::rows(&self) -> usize
 pub fn gfm::bits::BitMatrix::set(&mut self, usize, usize, bool)
 pub fn gfm::bits::BitMatrix::swap_rows(&mut self, usize, usize)
-pub fn gfm::bits::BitMatrix::zeros(usize, usize) -> core::result::Result<Self, gfm::GeometryError>
+pub fn gfm::bits::BitMatrix::zeros(usize, usize) -> core::result::Result<Self, gfm::CapacityError>
 impl core::clone::Clone for gfm::bits::BitMatrix
 pub fn gfm::bits::BitMatrix::clone(&self) -> Self
 impl core::cmp::Eq for gfm::bits::BitMatrix
@@ -43,10 +43,10 @@ pub const fn gfm::bits::Ple::rank(&self) -> usize
 pub const fn gfm::bits::Ple::rows(&self) -> usize
 impl gfm::bits::Ple
 pub fn gfm::bits::Ple::det(&self) -> bool
-pub fn gfm::bits::Ple::inverse_into(&self, &mut gfm::bits::BitMatrix) -> core::result::Result<(), gfm::SolveError>
+pub fn gfm::bits::Ple::inverse_into(&self, &mut gfm::bits::BitMatrix) -> core::result::Result<(), gfm::SingularError>
 pub fn gfm::bits::Ple::right_kernel_into(&self, &mut gfm::bits::BitMatrix)
 pub fn gfm::bits::Ple::rref_into(&self, &mut gfm::bits::BitMatrix)
-pub fn gfm::bits::Ple::solve_into(&self, &gfm::bits::BitMatrix, &mut gfm::bits::BitMatrix, &mut gfm::bits::SolveScratch) -> core::result::Result<(), gfm::SolveError>
+pub fn gfm::bits::Ple::solve_into(&self, &gfm::bits::BitMatrix, &mut gfm::bits::BitMatrix, &mut gfm::bits::SolveScratch) -> core::result::Result<(), gfm::InconsistentError>
 impl core::clone::Clone for gfm::bits::Ple
 pub fn gfm::bits::Ple::clone(&self) -> Self
 impl core::fmt::Debug for gfm::bits::Ple
@@ -91,14 +91,14 @@ pub mod gfm::dense
 pub struct gfm::dense::Matrix<F: fgf::field::FieldBuffer>
 impl<F: fgf::field::FieldBuffer> gfm::dense::Matrix<F>
 impl<F: fgf::field::FieldBuffer> gfm::dense::Matrix<F>
-pub fn gfm::dense::Matrix<F>::apply_row_perm(&mut self, &gfm::dense::Perm) -> core::result::Result<(), gfm::GeometryError>
-pub fn gfm::dense::Matrix<F>::apply_row_perm_inv(&mut self, &gfm::dense::Perm) -> core::result::Result<(), gfm::GeometryError>
+pub fn gfm::dense::Matrix<F>::apply_row_perm(&mut self, &gfm::dense::Perm)
+pub fn gfm::dense::Matrix<F>::apply_row_perm_inv(&mut self, &gfm::dense::Perm)
 pub fn gfm::dense::Matrix<F>::as_view_mut(&mut self) -> gfm::dense::ViewMut<'_, F>
 pub const fn gfm::dense::Matrix<F>::cols(&self) -> usize
 pub fn gfm::dense::Matrix<F>::compact_rows(&mut self)
-pub fn gfm::dense::Matrix<F>::from_rows(usize, usize, &[u8]) -> core::result::Result<Self, gfm::GeometryError>
+pub fn gfm::dense::Matrix<F>::from_rows(usize, usize, &[u8]) -> core::result::Result<Self, gfm::CapacityError>
 pub fn gfm::dense::Matrix<F>::get(&self, usize, usize) -> fgf::field::Elem<F>
-pub fn gfm::dense::Matrix<F>::identity(usize) -> core::result::Result<Self, gfm::GeometryError>
+pub fn gfm::dense::Matrix<F>::identity(usize) -> core::result::Result<Self, gfm::CapacityError>
 pub const fn gfm::dense::Matrix<F>::is_square(&self) -> bool
 pub const fn gfm::dense::Matrix<F>::pitch(&self) -> usize
 pub fn gfm::dense::Matrix<F>::row(&self, usize) -> &[u8]
@@ -106,7 +106,7 @@ pub fn gfm::dense::Matrix<F>::row_mut(&mut self, usize) -> &mut [u8]
 pub const fn gfm::dense::Matrix<F>::rows(&self) -> usize
 pub fn gfm::dense::Matrix<F>::set(&mut self, usize, usize, fgf::field::Elem<F>)
 pub fn gfm::dense::Matrix<F>::swap_rows(&mut self, usize, usize)
-pub fn gfm::dense::Matrix<F>::zeros(usize, usize) -> core::result::Result<Self, gfm::GeometryError>
+pub fn gfm::dense::Matrix<F>::zeros(usize, usize) -> core::result::Result<Self, gfm::CapacityError>
 impl<F: fgf::field::FieldBuffer> core::clone::Clone for gfm::dense::Matrix<F>
 pub fn gfm::dense::Matrix<F>::clone(&self) -> Self
 impl<F: fgf::field::FieldBuffer> core::cmp::Eq for gfm::dense::Matrix<F>
@@ -160,10 +160,10 @@ pub fn gfm::dense::Ple<F>::redecompose(&mut self, impl core::ops::function::FnOn
 pub const fn gfm::dense::Ple<F>::rows(&self) -> usize
 impl<F: fgf::field::FieldBuffer> gfm::dense::Ple<F>
 pub fn gfm::dense::Ple<F>::det(&self) -> fgf::field::Elem<F>
-pub fn gfm::dense::Ple<F>::inverse_into(&self, &mut gfm::dense::Matrix<F>) -> core::result::Result<(), gfm::SolveError>
+pub fn gfm::dense::Ple<F>::inverse_into(&self, &mut gfm::dense::Matrix<F>) -> core::result::Result<(), gfm::SingularError>
 pub fn gfm::dense::Ple<F>::right_kernel_into(&self, &mut gfm::dense::Matrix<F>)
 pub fn gfm::dense::Ple<F>::rref_into(&self, &mut gfm::dense::Matrix<F>)
-pub fn gfm::dense::Ple<F>::solve_into(&self, &gfm::dense::Matrix<F>, &mut gfm::dense::Matrix<F>, &mut gfm::dense::SolveScratch<F>) -> core::result::Result<(), gfm::SolveError>
+pub fn gfm::dense::Ple<F>::solve_into(&self, &gfm::dense::Matrix<F>, &mut gfm::dense::Matrix<F>, &mut gfm::dense::SolveScratch<F>) -> core::result::Result<(), gfm::InconsistentError>
 impl<F: core::clone::Clone + fgf::field::FieldBuffer> core::clone::Clone for gfm::dense::Ple<F>
 pub fn gfm::dense::Ple<F>::clone(&self) -> Self
 impl<F: fgf::field::FieldBuffer> core::fmt::Debug for gfm::dense::Ple<F>
@@ -181,7 +181,7 @@ pub fn gfm::dense::SmallMatrix<F, K>::from_matrix(&gfm::dense::Matrix<F>) -> Sel
 pub fn gfm::dense::SmallMatrix<F, K>::get(&self, usize, usize) -> fgf::field::Elem<F>
 pub fn gfm::dense::SmallMatrix<F, K>::rank(&self) -> usize
 pub fn gfm::dense::SmallMatrix<F, K>::set(&mut self, usize, usize, fgf::field::Elem<F>)
-pub fn gfm::dense::SmallMatrix<F, K>::solve_into(&self, &gfm::dense::Matrix<F>, &mut gfm::dense::Matrix<F>) -> core::result::Result<(), gfm::SolveError>
+pub fn gfm::dense::SmallMatrix<F, K>::solve_into(&self, &gfm::dense::Matrix<F>, &mut gfm::dense::Matrix<F>) -> core::result::Result<(), gfm::SingularError>
 pub fn gfm::dense::SmallMatrix<F, K>::zeros() -> Self
 impl<F: core::clone::Clone + fgf::field::FieldBuffer, const K: usize> core::clone::Clone for gfm::dense::SmallMatrix<F, K>
 pub fn gfm::dense::SmallMatrix<F, K>::clone(&self) -> Self
@@ -261,9 +261,9 @@ pub fn gfm::hybrid::Hybrid<F>::push_binary_row(&mut self, &[u32], &[u8])
 pub fn gfm::hybrid::Hybrid<F>::push_deferred_field_row(&mut self, &[u32], &[fgf::field::Elem<F>], &[u8])
 pub fn gfm::hybrid::Hybrid<F>::push_field_row(&mut self, &[u32], &[fgf::field::Elem<F>], &[u8])
 pub fn gfm::hybrid::Hybrid<F>::replace_rhs(&mut self, usize, &[u8])
-pub fn gfm::hybrid::Hybrid<F>::resolve_into(&mut self, &mut gfm::dense::Matrix<F>, &mut [bool]) -> core::result::Result<usize, gfm::SolveError>
-pub fn gfm::hybrid::Hybrid<F>::solve(&mut self) -> core::result::Result<gfm::hybrid::Solution<F>, gfm::SolveError>
-pub fn gfm::hybrid::Hybrid<F>::solve_into(&mut self, &mut gfm::dense::Matrix<F>, &mut [bool]) -> core::result::Result<usize, gfm::SolveError>
+pub fn gfm::hybrid::Hybrid<F>::resolve_into(&mut self, &mut gfm::dense::Matrix<F>, &mut [bool]) -> core::result::Result<usize, gfm::InconsistentError>
+pub fn gfm::hybrid::Hybrid<F>::solve(&mut self) -> core::result::Result<gfm::hybrid::Solution<F>, gfm::InconsistentError>
+pub fn gfm::hybrid::Hybrid<F>::solve_into(&mut self, &mut gfm::dense::Matrix<F>, &mut [bool]) -> core::result::Result<usize, gfm::InconsistentError>
 pub fn gfm::hybrid::Hybrid<F>::with_initial_inactive(usize, usize, &[u32]) -> Self
 impl<F: fgf::field::FieldBuffer> core::fmt::Debug for gfm::hybrid::Hybrid<F>
 pub fn gfm::hybrid::Hybrid<F>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -341,7 +341,7 @@ pub fn gfm::incremental::Echelon<F>::absorb_unit(&mut self, usize, &[u8]) -> gfm
 pub fn gfm::incremental::Echelon<F>::advance_prefix(&mut self, usize)
 pub fn gfm::incremental::Echelon<F>::is_complete(&self) -> bool
 pub fn gfm::incremental::Echelon<F>::is_pivot(&self, usize) -> bool
-pub fn gfm::incremental::Echelon<F>::new(usize, usize, gfm::incremental::EchelonMode) -> core::result::Result<Self, gfm::GeometryError>
+pub fn gfm::incremental::Echelon<F>::new(usize, usize, gfm::incremental::EchelonMode) -> core::result::Result<Self, gfm::CapacityError>
 pub fn gfm::incremental::Echelon<F>::newly_recovered(&self) -> impl core::iter::traits::iterator::Iterator<Item = (usize, &[u8])> + '_
 pub fn gfm::incremental::Echelon<F>::newly_recovered_columns(&self) -> &[usize]
 pub fn gfm::incremental::Echelon<F>::pivot_columns(&self) -> impl core::iter::traits::iterator::Iterator<Item = usize> + '_
@@ -373,58 +373,69 @@ impl<'a, F> core::marker::Unpin for gfm::incremental::RetainedRow<'a, F> where c
 impl<'a, F> core::marker::UnsafeUnpin for gfm::incremental::RetainedRow<'a, F> where core::marker::PhantomData<F>: core::marker::UnsafeUnpin
 impl<'a, F> core::panic::unwind_safe::RefUnwindSafe for gfm::incremental::RetainedRow<'a, F> where core::marker::PhantomData<F>: core::panic::unwind_safe::RefUnwindSafe
 impl<'a, F> core::panic::unwind_safe::UnwindSafe for gfm::incremental::RetainedRow<'a, F> where core::marker::PhantomData<F>: core::panic::unwind_safe::UnwindSafe
-#[non_exhaustive] pub enum gfm::GeometryError
-pub gfm::GeometryError::Overflow
-pub gfm::GeometryError::Overflow::pitch: usize
-pub gfm::GeometryError::Overflow::rows: usize
-pub gfm::GeometryError::Ragged
-pub gfm::GeometryError::Ragged::element_bytes: usize
-pub gfm::GeometryError::Ragged::len: usize
-pub gfm::GeometryError::Shape
-pub gfm::GeometryError::Shape::lhs: (usize, usize)
-pub gfm::GeometryError::Shape::rhs: (usize, usize)
-impl core::clone::Clone for gfm::GeometryError
-pub fn gfm::GeometryError::clone(&self) -> Self
-impl core::cmp::Eq for gfm::GeometryError
-pub fn gfm::GeometryError::assert_fields_are_eq(&self)
-impl core::cmp::PartialEq for gfm::GeometryError
-pub fn gfm::GeometryError::eq(&self, &Self) -> bool
-impl core::error::Error for gfm::GeometryError
-impl core::fmt::Debug for gfm::GeometryError
-pub fn gfm::GeometryError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for gfm::GeometryError
-pub fn gfm::GeometryError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for gfm::GeometryError
-impl core::marker::Freeze for gfm::GeometryError
-impl core::marker::Send for gfm::GeometryError
-impl core::marker::Sync for gfm::GeometryError
-impl core::marker::Unpin for gfm::GeometryError
-impl core::marker::UnsafeUnpin for gfm::GeometryError
-impl core::panic::unwind_safe::RefUnwindSafe for gfm::GeometryError
-impl core::panic::unwind_safe::UnwindSafe for gfm::GeometryError
-#[non_exhaustive] pub enum gfm::SolveError
-pub gfm::SolveError::Inconsistent
-pub gfm::SolveError::Inconsistent::row: usize
-pub gfm::SolveError::Singular
-pub gfm::SolveError::Singular::order: usize
-pub gfm::SolveError::Singular::rank: usize
-impl core::clone::Clone for gfm::SolveError
-pub fn gfm::SolveError::clone(&self) -> Self
-impl core::cmp::Eq for gfm::SolveError
-pub fn gfm::SolveError::assert_fields_are_eq(&self)
-impl core::cmp::PartialEq for gfm::SolveError
-pub fn gfm::SolveError::eq(&self, &Self) -> bool
-impl core::error::Error for gfm::SolveError
-impl core::fmt::Debug for gfm::SolveError
-pub fn gfm::SolveError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for gfm::SolveError
-pub fn gfm::SolveError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for gfm::SolveError
-impl core::marker::Freeze for gfm::SolveError
-impl core::marker::Send for gfm::SolveError
-impl core::marker::Sync for gfm::SolveError
-impl core::marker::Unpin for gfm::SolveError
-impl core::marker::UnsafeUnpin for gfm::SolveError
-impl core::panic::unwind_safe::RefUnwindSafe for gfm::SolveError
-impl core::panic::unwind_safe::UnwindSafe for gfm::SolveError
+#[non_exhaustive] pub struct gfm::CapacityError
+pub gfm::CapacityError::cols: usize
+pub gfm::CapacityError::rows: usize
+impl core::clone::Clone for gfm::CapacityError
+pub fn gfm::CapacityError::clone(&self) -> Self
+impl core::cmp::Eq for gfm::CapacityError
+pub fn gfm::CapacityError::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for gfm::CapacityError
+pub fn gfm::CapacityError::eq(&self, &Self) -> bool
+impl core::error::Error for gfm::CapacityError
+impl core::fmt::Debug for gfm::CapacityError
+pub fn gfm::CapacityError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for gfm::CapacityError
+pub fn gfm::CapacityError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for gfm::CapacityError
+impl core::marker::Freeze for gfm::CapacityError
+impl core::marker::Send for gfm::CapacityError
+impl core::marker::Sync for gfm::CapacityError
+impl core::marker::Unpin for gfm::CapacityError
+impl core::marker::UnsafeUnpin for gfm::CapacityError
+impl core::panic::unwind_safe::RefUnwindSafe for gfm::CapacityError
+impl core::panic::unwind_safe::UnwindSafe for gfm::CapacityError
+#[non_exhaustive] pub struct gfm::InconsistentError
+pub gfm::InconsistentError::row: usize
+impl core::clone::Clone for gfm::InconsistentError
+pub fn gfm::InconsistentError::clone(&self) -> Self
+impl core::cmp::Eq for gfm::InconsistentError
+pub fn gfm::InconsistentError::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for gfm::InconsistentError
+pub fn gfm::InconsistentError::eq(&self, &Self) -> bool
+impl core::error::Error for gfm::InconsistentError
+impl core::fmt::Debug for gfm::InconsistentError
+pub fn gfm::InconsistentError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for gfm::InconsistentError
+pub fn gfm::InconsistentError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for gfm::InconsistentError
+impl core::marker::Freeze for gfm::InconsistentError
+impl core::marker::Send for gfm::InconsistentError
+impl core::marker::Sync for gfm::InconsistentError
+impl core::marker::Unpin for gfm::InconsistentError
+impl core::marker::UnsafeUnpin for gfm::InconsistentError
+impl core::panic::unwind_safe::RefUnwindSafe for gfm::InconsistentError
+impl core::panic::unwind_safe::UnwindSafe for gfm::InconsistentError
+#[non_exhaustive] pub struct gfm::SingularError
+pub gfm::SingularError::order: usize
+pub gfm::SingularError::rank: usize
+impl core::clone::Clone for gfm::SingularError
+pub fn gfm::SingularError::clone(&self) -> Self
+impl core::cmp::Eq for gfm::SingularError
+pub fn gfm::SingularError::assert_fields_are_eq(&self)
+impl core::cmp::PartialEq for gfm::SingularError
+pub fn gfm::SingularError::eq(&self, &Self) -> bool
+impl core::error::Error for gfm::SingularError
+impl core::fmt::Debug for gfm::SingularError
+pub fn gfm::SingularError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for gfm::SingularError
+pub fn gfm::SingularError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for gfm::SingularError
+impl core::marker::Freeze for gfm::SingularError
+impl core::marker::Send for gfm::SingularError
+impl core::marker::Sync for gfm::SingularError
+impl core::marker::Unpin for gfm::SingularError
+impl core::marker::UnsafeUnpin for gfm::SingularError
+impl core::panic::unwind_safe::RefUnwindSafe for gfm::SingularError
+impl core::panic::unwind_safe::UnwindSafe for gfm::SingularError
 # external re-exports

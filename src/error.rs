@@ -1,100 +1,77 @@
-//! Error types, one small enum per failure domain.
+//! Error types, one small struct per failure condition.
 //!
-//! Hand-rolled, matching the rest of the stack. Struct-variant fields carry
-//! both the offending value and the limit it violated, so a caller can
-//! report or recover without re-running the check.
+//! Hand-rolled, matching the rest of the stack. Each type carries the values
+//! that describe its condition, so a caller can report or recover without
+//! re-running the check.
 //!
 //! Note what is *not* an error: rank deficiency, a zero determinant, an
 //! empty kernel, and division by zero (`inv(0) == 0` is inherited from
-//! `fgf` and is total). Only invalid geometry and an inconsistent system
-//! are errors.
+//! `fgf` and is total). Only unrepresentable geometry, an inconsistent
+//! system, and a singular square solve or inverse request are errors.
 
 use core::fmt;
 
-/// Invalid matrix geometry at a public boundary.
+/// The requested matrix geometry cannot be represented.
 ///
-/// Geometry is validated with `checked_mul` before any mutation begins, so
-/// receiving this error guarantees the inputs were left untouched.
+/// Every dimension product is checked before a matrix of that geometry is
+/// built, so receiving this error means no such matrix exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum GeometryError {
-    /// A dimension product overflowed `usize` (`rows * pitch`, or `cols`
-    /// times the element width).
-    Overflow {
-        /// The first operand of the product that overflowed.
-        rows: usize,
-        /// The second operand of the product that overflowed.
-        pitch: usize,
-    },
-    /// Buffer length is not a whole number of elements.
-    Ragged {
-        /// The buffer length in bytes that was rejected.
-        len: usize,
-        /// The element size in bytes it must be a multiple of.
-        element_bytes: usize,
-    },
-    /// Operand shapes do not compose.
-    Shape {
-        /// `(rows, cols)` of the left operand.
-        lhs: (usize, usize),
-        /// `(rows, cols)` of the right operand.
-        rhs: (usize, usize),
-    },
+pub struct CapacityError {
+    /// Requested row count.
+    pub rows: usize,
+    /// Requested column count.
+    pub cols: usize,
 }
 
-impl fmt::Display for GeometryError {
+impl fmt::Display for CapacityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Overflow { rows, pitch } => {
-                write!(f, "matrix geometry overflows usize: {rows} * {pitch}")
-            }
-            Self::Ragged { len, element_bytes } => write!(
-                f,
-                "buffer of {len} bytes is not a whole number of {element_bytes}-byte elements"
-            ),
-            Self::Shape { lhs, rhs } => {
-                write!(f, "operand shapes do not compose: {lhs:?} vs {rhs:?}")
-            }
-        }
+        write!(
+            f,
+            "matrix geometry ({}, {}) exceeds the representable capacity",
+            self.rows, self.cols
+        )
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for GeometryError {}
+impl core::error::Error for CapacityError {}
 
-/// A system could not be solved as posed.
-///
-/// Rank deficiency alone is *not* an error: a rank-deficient matrix produces
-/// a rank-deficient answer. These are the two failures that remain.
+/// The system has no solution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum SolveError {
-    /// A zero row with a nonzero right-hand side: the system has no solution.
-    Inconsistent {
-        /// Index of a genuinely inconsistent row.
-        row: usize,
-    },
-    /// An inverse was requested of a square matrix that is not full rank.
-    Singular {
-        /// The rank the factorization actually found.
-        rank: usize,
-        /// The order (side length) a full-rank matrix would need.
-        order: usize,
-    },
+pub struct InconsistentError {
+    /// Original input equation index (row of `A`, or push order in
+    /// [`crate::hybrid::Hybrid`]) that contradicts the equations the solver
+    /// kept as its basis.
+    pub row: usize,
 }
 
-impl fmt::Display for SolveError {
+impl fmt::Display for InconsistentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Inconsistent { row } => {
-                write!(f, "system is inconsistent at row {row}")
-            }
-            Self::Singular { rank, order } => {
-                write!(f, "matrix is singular: rank {rank} of order {order}")
-            }
-        }
+        write!(f, "system is inconsistent at row {}", self.row)
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for SolveError {}
+impl core::error::Error for InconsistentError {}
+
+/// A square solve or inverse was requested of a matrix that is not full rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SingularError {
+    /// Rank found by the factorization.
+    pub rank: usize,
+    /// Order (side length) of the square matrix.
+    pub order: usize,
+}
+
+impl fmt::Display for SingularError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "matrix is singular: rank {} of order {}",
+            self.rank, self.order
+        )
+    }
+}
+
+impl core::error::Error for SingularError {}

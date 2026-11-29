@@ -1,5 +1,5 @@
 //! Reporting surfaces: error `Display` output carries the offending values
-//! each variant stores, and `Debug` summaries carry the shape facts a caller
+//! each error stores, and `Debug` summaries carry the shape facts a caller
 //! needs to identify a value. Wording is not part of the contract.
 
 use fgf::FiniteField;
@@ -8,7 +8,7 @@ use gfm::bits::{BitMatrix, Ple as BitPle, PleScratch as BitPleScratch, SolveScra
 use gfm::dense::{Matrix, Ple, SmallMatrix, SolveScratch};
 use gfm::hybrid::Hybrid;
 use gfm::incremental::{Echelon, EchelonMode};
-use gfm::{GeometryError, SolveError};
+use gfm::{CapacityError, InconsistentError, SingularError};
 
 type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
 
@@ -23,56 +23,46 @@ fn mentions(rendered: &str, values: &[usize]) {
 }
 
 #[test]
-fn geometry_errors_report_their_operands() {
-    let overflow = Matrix::<Gf8>::zeros(usize::MAX, usize::MAX).unwrap_err();
-    let GeometryError::Overflow { rows, pitch } = overflow else {
-        panic!("expected an overflow, got {overflow:?}");
-    };
-    mentions(&overflow.to_string(), &[rows, pitch]);
+fn capacity_errors_report_their_operands() {
+    let overflow = Matrix::<Gf8>::zeros(usize::MAX, 0).unwrap_err();
+    let CapacityError { rows, cols, .. } = overflow;
+    assert_eq!((rows, cols), (usize::MAX, 0));
+    mentions(&overflow.to_string(), &[rows, cols]);
 
-    let shape = Matrix::<Gf8>::from_rows(2, 2, &[0, 1, 2]).unwrap_err();
-    assert_eq!(
-        shape,
-        GeometryError::Shape {
-            lhs: (2, 2),
-            rhs: (3, 1)
-        }
-    );
-    mentions(&shape.to_string(), &[2, 3, 1]);
+    let bits = BitMatrix::zeros(usize::MAX, 0).unwrap_err();
+    let CapacityError { rows, cols, .. } = bits;
+    assert_eq!((rows, cols), (usize::MAX, 0));
+    mentions(&bits.to_string(), &[rows, cols]);
 
-    let ragged = GeometryError::Ragged {
-        len: 7,
-        element_bytes: 4,
-    };
-    mentions(&ragged.to_string(), &[7, 4]);
-
-    #[cfg(feature = "std")]
-    {
-        let surfaced: &dyn std::error::Error = &shape;
-        assert!(surfaced.source().is_none());
-    }
+    let surfaced: &dyn core::error::Error = &overflow;
+    assert!(surfaced.source().is_none());
 }
 
 #[test]
-fn solve_errors_report_their_operands() {
+fn inconsistent_errors_report_their_operands() {
     let mut hybrid = Hybrid::<Gf8>::new(2, 1);
     hybrid.push_binary_row(&[], &[1]);
     let inconsistent = hybrid.solve().unwrap_err();
-    assert_eq!(inconsistent, SolveError::Inconsistent { row: 0 });
-    mentions(&inconsistent.to_string(), &[0]);
+    let InconsistentError { row, .. } = inconsistent;
+    assert_eq!(row, 0);
+    mentions(&inconsistent.to_string(), &[row]);
 
+    let surfaced: &dyn core::error::Error = &inconsistent;
+    assert!(surfaced.source().is_none());
+}
+
+#[test]
+fn singular_errors_report_their_operands() {
     let m = Matrix::<Gf8>::from_rows(3, 3, &[1, 0, 0, 0, 1, 0, 0, 0, 0]).unwrap();
     let singular = Ple::decompose(m)
         .inverse_into(&mut Matrix::<Gf8>::zeros(3, 3).unwrap())
         .unwrap_err();
-    assert_eq!(singular, SolveError::Singular { rank: 2, order: 3 });
-    mentions(&singular.to_string(), &[2, 3]);
+    let SingularError { rank, order, .. } = singular;
+    assert_eq!((rank, order), (2, 3));
+    mentions(&singular.to_string(), &[rank, order]);
 
-    #[cfg(feature = "std")]
-    {
-        let surfaced: &dyn std::error::Error = &singular;
-        assert!(surfaced.source().is_none());
-    }
+    let surfaced: &dyn core::error::Error = &singular;
+    assert!(surfaced.source().is_none());
 }
 
 #[test]

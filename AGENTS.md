@@ -50,7 +50,8 @@ Crate-specific values and recipes belong in `crate.just`.
   bound or adding another elimination requires independent correctness and
   paired measurements.
 - Rank deficiency is a normal factorization result. Inconsistent systems and
-  singular inverse requests use the documented `SolveError` variants.
+  singular inverse requests use the documented `InconsistentError` and
+  `SingularError` values.
 - `fgf` defines `inv(0) == 0`; test pivots explicitly rather than inferring
   singularity from division.
 - Dense storage has a 32-byte-aligned base, pitch divisible by 32, and zero
@@ -96,8 +97,9 @@ operation bodies. Each stable item has exactly one path.
 
 The stable module set is closed for the major version: `dense`, `bits`,
 `incremental`, `hybrid`, and the feature-gated `internals` facade. `error` is
-private and surfaces only `GeometryError` and `SolveError` at the crate root.
-No approval adds a stable module inside the major.
+private and surfaces only `CapacityError`, `InconsistentError`, and
+`SingularError` at the crate root. No approval adds a stable module inside the
+major.
 
 New stable items are placed by this ordered first-match list:
 
@@ -118,6 +120,59 @@ operation's module; backend representations stay private or behind
 threshold, capability boolean, or kernel name appears in it. The committed
 inventory under `api/` is the source-level contract, `just api` checks it, and
 regenerating it happens only inside an authorized API change.
+
+## Error classification
+
+Umbrella E1–E4 decides whether a broken contract is a compile-time
+assertion, a panic, or a value. The classification below is the crate's
+table; moving a row is an API change.
+
+- **E1 — compile-time type and const assertions.** `SmallMatrix<F, K>`
+  requires `K <= 64` through its associated `ORDER_WITHIN_BOUND` const
+  assertion, evaluated by construction. Merely naming the type need not
+  evaluate the assertion.
+- **E2 — type-dependent runtime construction checks.** None. Every
+  type-dependent limit is either an E1 assertion or a representable-range
+  check that depends on runtime dimensions (E3).
+- **E3 — consuming-operation preconditions and representable limits.**
+  These panic, naming the operation and the offending operands, before any
+  output is written:
+  - index, point, and row queries: `Matrix::{get, set, row, row_mut,
+    swap_rows}`, `ViewMut::{get, set, row, row_mut}`, `BitMatrix::{get, set,
+    row, swap_rows}`;
+  - packed-input shape: `Matrix::from_rows` and `BitMatrix::from_rows`
+    reject a byte length that does not match the declared shape;
+  - permutation application: `Matrix::{apply_row_perm, apply_row_perm_inv}`,
+    `BitMatrix::{apply_row_perm, apply_row_perm_inv}`, and `Perm::{record_swap,
+    apply, apply_inv, compose, image_at}`;
+  - factorization output shapes: `Ple::{det, rref_into, right_kernel_into,
+    solve_into, inverse_into}` and the bit `Ple` counterparts;
+  - multiplication and triangular solves: `dense::{mul_into, mul_add}`,
+    `dense::{solve_lower_unit_assign, solve_upper_assign}`. A zero diagonal
+    in `solve_upper_assign` is checked across the whole triangle before the
+    right-hand side is touched;
+  - compact matrices: `SmallMatrix::{from_matrix, get, set, solve_into}`;
+  - streaming state: `Echelon::{is_pivot, advance_prefix, absorb,
+    absorb_unit, recovered_value}`, `RetainedRow::mul_coefficients_add`, and
+    `Solution::{value, is_determined}`;
+  - sparse solver: `Hybrid::{new, with_initial_inactive}` reject more than
+    `u32::MAX` columns, a non-integral payload width, and unrepresentable
+    output geometry; `with_initial_inactive` also rejects malformed inactive
+    sets. `Hybrid::{push_binary_row, push_field_row, push_deferred_field_row,
+    extend_equations}` reject malformed equations and counts above `u32::MAX`.
+    `replace_rhs` rejects an invalid row or payload width. `solve_into` and
+    `resolve_into` reject invalid output shapes. `Hybrid::{solve, solve_into,
+    resolve_into}` reject unrepresentable dense workspace geometry.
+- **E4 — recoverable capacity and data-dependent algebraic outcomes.**
+  `CapacityError` for geometry that cannot be represented, `InconsistentError`
+  for a system with no solution, `SingularError` for a rank-deficient square
+  matrix in dense or bit `Ple::inverse_into` or in `SmallMatrix::solve_into`,
+  and `Innovation` for the verdict of one absorbed equation. Each error type
+  represents one condition.
+- **Allocator / OOM.** Allocation failure itself is not classified: the
+  allocator aborts, or `Vec` growth panics through `std`'s
+  capacity handling. Every allocating method can therefore panic for lack of
+  memory even when its operands satisfy the table above.
 
 ## Backend selection
 

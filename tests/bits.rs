@@ -1,12 +1,12 @@
 //! The GF(2) domain against its contracts: `fgf::ops::bits`-packed layout
 //! invariants, bit accessors, masking of out-of-range bits, index-only row
-//! exchange, row permutation with compaction, and the geometry errors that
-//! reject a mismatched shape.
+//! exchange, row permutation with compaction, the capacity limits, and the
+//! malformed operand shapes that panic.
 
 mod common;
 
 use common::{draw, noise, sample_dims};
-use gfm::GeometryError;
+use gfm::CapacityError;
 use gfm::bits::BitMatrix;
 use gfm::dense::Perm;
 use gfm::internals::BitMatrixInternals;
@@ -150,7 +150,7 @@ fn permute_and_compact_preserve_logical_content() {
         for image in common::all_images(n) {
             let mut m = BitMatrix::from_rows(n, 70, &row_bits(n, 70, 0x77)).unwrap();
             let before: Vec<Vec<u8>> = (0..n).map(|r| m.row(r).to_vec()).collect();
-            m.apply_row_perm(&common::perm_from_image(&image)).unwrap();
+            m.apply_row_perm(&common::perm_from_image(&image));
             let logical: Vec<Vec<u8>> = (0..n).map(|r| m.row(r).to_vec()).collect();
             for (x, &src) in image.iter().enumerate() {
                 assert_eq!(m.row(x), &before[src][..], "permuted row {x}");
@@ -171,7 +171,7 @@ fn permute_and_compact_preserve_logical_content() {
     let mut image: Vec<usize> = (0..rows).collect();
     p.apply(&mut image);
     let before: Vec<Vec<u8>> = (0..rows).map(|r| m.row(r).to_vec()).collect();
-    m.apply_row_perm(&p).unwrap();
+    m.apply_row_perm(&p);
     for (x, &src) in image.iter().enumerate() {
         assert_eq!(m.row(x), &before[src][..], "row {x}");
     }
@@ -183,64 +183,57 @@ fn permute_and_compact_preserve_logical_content() {
 }
 
 #[test]
-fn geometry_errors_are_exact_and_state_preserving() {
-    // rows * pitch overflows `usize`.
-    let err = BitMatrix::zeros(usize::MAX / 4, 100).unwrap_err();
-    assert_eq!(
-        err,
-        GeometryError::Overflow {
-            rows: usize::MAX / 4,
-            pitch: 64,
-        }
-    );
-    let err = BitMatrix::zeros(usize::MAX, 1).unwrap_err();
-    assert_eq!(
-        err,
-        GeometryError::Overflow {
-            rows: usize::MAX,
-            pitch: 64,
-        }
-    );
-    let err = BitMatrix::from_rows(2, 70, &[0u8; 5]).unwrap_err();
-    assert_eq!(
-        err,
-        GeometryError::Shape {
-            lhs: (2, 70),
-            rhs: (5, 1),
-        }
-    );
-    let mut m = BitMatrix::from_rows(4, 40, &row_bits(4, 40, 0x42)).unwrap();
-    let snapshot = m.clone();
-    let err = m.apply_row_perm(&Perm::identity(3)).unwrap_err();
-    assert_eq!(
-        err,
-        GeometryError::Shape {
-            lhs: (4, 40),
-            rhs: (3, 3),
-        }
-    );
-    assert_eq!(m, snapshot);
+fn capacity_errors_are_exact() {
+    // The indirect row map alone exceeds `isize::MAX`.
+    let err = BitMatrix::zeros(usize::MAX, 0).unwrap_err();
+    let CapacityError { rows, cols, .. } = err;
+    assert_eq!((rows, cols), (usize::MAX, 0));
+
+    // `rows * pitch` plus alignment slack exceeds `isize::MAX`.
+    let rows = isize::MAX as usize / 64 + 1;
+    let err = BitMatrix::zeros(rows, 1).unwrap_err();
+    let CapacityError {
+        rows: got_rows,
+        cols: got_cols,
+        ..
+    } = err;
+    assert_eq!((got_rows, got_cols), (rows, 1));
 }
 
 #[test]
+#[should_panic(expected = "BitMatrix::from_rows")]
+fn from_rows_rejects_wrong_byte_count() {
+    let _ = BitMatrix::from_rows(2, 70, &[0u8; 5]);
+}
+
+#[test]
+#[should_panic(expected = "BitMatrix::from_rows")]
+fn from_rows_rejects_an_overflowing_packed_length_before_geometry() {
+    let _ = BitMatrix::from_rows(usize::MAX, 9, &[]);
+}
+
+#[test]
+#[should_panic(expected = "BitMatrix::apply_row_perm")]
+fn apply_row_perm_rejects_mismatched_length() {
+    let mut m = BitMatrix::from_rows(4, 40, &row_bits(4, 40, 0x42)).unwrap();
+    m.apply_row_perm(&Perm::identity(3));
+}
+
+#[test]
+#[should_panic(expected = "BitMatrix::apply_row_perm_inv")]
 fn apply_row_perm_inv_rejects_mismatched_length() {
-    // Live bytes with clean padding: two bytes per row, low 5 bits live.
+    let mut m = BitMatrix::from_rows(4, 13, &row_bits(4, 13, 0xE200)).unwrap();
+    m.apply_row_perm_inv(&Perm::identity(5));
+}
+
+#[test]
+fn apply_row_perm_inv_round_trips() {
     let mut m = BitMatrix::from_rows(4, 13, &row_bits(4, 13, 0xE200)).unwrap();
     let snapshot = m.clone();
-    let err = m.apply_row_perm_inv(&Perm::identity(5)).unwrap_err();
-    assert_eq!(
-        err,
-        GeometryError::Shape {
-            lhs: (4, 13),
-            rhs: (5, 5),
-        }
-    );
-    assert_eq!(m, snapshot, "matrix changed on a rejected permutation");
-
     let mut p = Perm::identity(4);
     p.record_swap(0, 3);
-    m.apply_row_perm(&p).unwrap();
-    m.apply_row_perm_inv(&p).unwrap();
+    m.apply_row_perm(&p);
+    m.apply_row_perm_inv(&p);
     assert_eq!(m, snapshot);
 }
 
@@ -268,7 +261,7 @@ mod physical {
             for i in 0..rows {
                 p.record_swap(i, i + draw(&mut state, rows - i));
             }
-            m.apply_row_perm(&p).unwrap();
+            m.apply_row_perm(&p);
             assert_padding_zero(&m);
             m.compact_rows();
             assert_padding_zero(&m);

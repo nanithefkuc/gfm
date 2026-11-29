@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 
 use fgf::{Elem, FieldBuffer, FieldElem, ops};
 
-use crate::GeometryError;
+use crate::CapacityError;
 use crate::dense::Matrix;
 use crate::incremental::Innovation;
 
@@ -150,8 +150,15 @@ impl<'a, F: FieldBuffer> RetainedRow<'a, F> {
     /// # Panics
     ///
     /// Panics unless `out` contains exactly `cols` field elements.
+    #[track_caller]
     pub fn mul_coefficients_add(&self, out: &mut [u8], factor: Elem<F>) {
-        assert_eq!(out.len(), self.cols * F::BYTES, "coefficient output length");
+        assert_eq!(
+            out.len(),
+            self.cols * F::BYTES,
+            "RetainedRow::mul_coefficients_add: output has {} bytes, expected {}",
+            out.len(),
+            self.cols * F::BYTES
+        );
         let dst_start = self.pivot * F::BYTES;
         let src_start = self.physical;
         let len = self.span * F::BYTES;
@@ -188,8 +195,8 @@ impl<F: FieldBuffer> Echelon<F> {
     ///
     /// # Errors
     ///
-    /// [`GeometryError::Overflow`] if the state geometry overflows.
-    pub fn new(cols: usize, rhs_cols: usize, mode: EchelonMode) -> Result<Self, GeometryError> {
+    /// [`CapacityError`] if the state geometry cannot be represented.
+    pub fn new(cols: usize, rhs_cols: usize, mode: EchelonMode) -> Result<Self, CapacityError> {
         let pivots = Matrix::<F>::zeros(cols, cols)?;
         let rhs = Matrix::<F>::zeros(cols, rhs_cols)?;
         Ok(Self {
@@ -240,8 +247,13 @@ impl<F: FieldBuffer> Echelon<F> {
     ///
     /// Panics if `column` is outside `0..cols`.
     #[must_use]
+    #[track_caller]
     pub fn is_pivot(&self, column: usize) -> bool {
-        assert!(column < self.cols, "is_pivot column out of range");
+        assert!(
+            column < self.cols,
+            "Echelon::is_pivot: column {column} out of bounds for {} columns",
+            self.cols
+        );
         self.pivot_of_col[self.logical_to_physical(column)].is_some()
     }
 
@@ -277,8 +289,13 @@ impl<F: FieldBuffer> Echelon<F> {
     /// # Panics
     ///
     /// Panics if `count > cols`.
+    #[track_caller]
     pub fn advance_prefix(&mut self, count: usize) {
-        assert!(count <= self.cols, "advanced prefix exceeds column count");
+        assert!(
+            count <= self.cols,
+            "Echelon::advance_prefix: count {count} exceeds {} columns",
+            self.cols
+        );
         if count == 0 {
             return;
         }
@@ -305,25 +322,46 @@ impl<F: FieldBuffer> Echelon<F> {
         self.column_offset = (self.column_offset + count) % self.cols;
         self.newly_recovered.clear();
     }
-    /// Retains a unit equation at a currently free pivot column.
+    /// Retains a unit equation at a pivot column.
     ///
-    /// This is the allocation-free systematic-packet path: it avoids building
-    /// and reducing a dense coefficient scratch row. `rhs` holds `rhs_cols`
-    /// packed field elements (`rhs_cols * F::BYTES` bytes).
+    /// A free column takes the allocation-free systematic-packet path without
+    /// building a dense coefficient scratch row. If the column already
+    /// carries a pivot, the unit equation is reduced in the existing scratch
+    /// instead of overwriting the pivot. `rhs` holds `rhs_cols` packed field
+    /// elements (`rhs_cols * F::BYTES` bytes).
+    ///
+    /// Packets accept every lane the field decoder accepts; see the module
+    /// documentation for the noncanonical-lane contract.
     ///
     /// # Panics
     ///
-    /// Panics if `column` is out of range, already pivoted, or `rhs` is not
+    /// Panics if `column` is out of range or `rhs` is not
     /// `rhs_cols * F::BYTES` bytes.
+    #[track_caller]
     pub fn absorb_unit(&mut self, column: usize, rhs: &[u8]) -> Innovation {
-        assert!(column < self.cols, "pivot column out of range");
         assert!(
-            self.pivot_of_col[self.logical_to_physical(column)].is_none(),
-            "unit pivot column is occupied"
+            column < self.cols,
+            "Echelon::absorb_unit: column {column} out of bounds for {} columns",
+            self.cols
         );
-        assert_eq!(rhs.len(), self.scratch_rhs.len(), "right-hand side length");
+        assert_eq!(
+            rhs.len(),
+            self.scratch_rhs.len(),
+            "Echelon::absorb_unit: right-hand side has {} bytes, expected {}",
+            rhs.len(),
+            self.scratch_rhs.len()
+        );
         self.newly_recovered.clear();
         let physical = (self.column_offset + column) % self.cols;
+        if self.pivot_of_col[physical].is_some() {
+            self.scratch_coeffs.fill(0);
+            F::encode(
+                &mut self.scratch_coeffs[physical * F::BYTES..(physical + 1) * F::BYTES],
+                Elem::<F>::ONE,
+            );
+            self.scratch_rhs.copy_from_slice(rhs);
+            return self.reduce_scratch();
+        }
         let slot = self.take_slot();
         if self.unit_physical[slot] != Some(physical) {
             self.pivots.row_mut(slot).fill(0);
@@ -345,19 +383,41 @@ impl<F: FieldBuffer> Echelon<F> {
     /// bytes) and a right-hand side (`rhs_cols` elements,
     /// `rhs_cols * F::BYTES` bytes), both packed little-endian.
     ///
+    /// Packets accept every lane the field decoder accepts; see the module
+    /// documentation for the noncanonical-lane contract.
+    ///
     /// # Panics
     ///
     /// Panics unless `coeffs` is `cols * F::BYTES` bytes and `rhs` is
     /// `rhs_cols * F::BYTES` bytes.
+    #[track_caller]
     pub fn absorb(&mut self, coeffs: &[u8], rhs: &[u8]) -> Innovation {
-        assert_eq!(coeffs.len(), self.cols * F::BYTES, "coefficient length");
-        assert_eq!(rhs.len(), self.scratch_rhs.len(), "right-hand side length");
+        assert_eq!(
+            coeffs.len(),
+            self.cols * F::BYTES,
+            "Echelon::absorb: coefficients have {} bytes, expected {}",
+            coeffs.len(),
+            self.cols * F::BYTES
+        );
+        assert_eq!(
+            rhs.len(),
+            self.scratch_rhs.len(),
+            "Echelon::absorb: right-hand side has {} bytes, expected {}",
+            rhs.len(),
+            self.scratch_rhs.len()
+        );
         let offset = self.column_offset * F::BYTES;
         let first = self.scratch_coeffs.len() - offset;
         self.scratch_coeffs[offset..].copy_from_slice(&coeffs[..first]);
         self.scratch_coeffs[..offset].copy_from_slice(&coeffs[first..]);
         self.scratch_rhs.copy_from_slice(rhs);
         self.newly_recovered.clear();
+        self.reduce_scratch()
+    }
+
+    /// Reduces the prepared scratch row against the retained pivots and
+    /// records the resulting innovation.
+    fn reduce_scratch(&mut self) -> Innovation {
         // Reduce coefficients in pivot order. For codec-sized systems, collect
         // the matching RHS operation into one gather so each payload byte is
         // loaded and stored once rather than once per pivot.
@@ -572,8 +632,13 @@ impl<F: FieldBuffer> Echelon<F> {
     ///
     /// Panics if `column` is outside `0..cols`.
     #[must_use]
+    #[track_caller]
     pub fn recovered_value(&self, column: usize) -> Option<&[u8]> {
-        assert!(column < self.cols, "recovered_value column out of range");
+        assert!(
+            column < self.cols,
+            "Echelon::recovered_value: column {column} out of bounds for {} columns",
+            self.cols
+        );
         let physical = self.logical_to_physical(column);
         if !self.recovered[physical] {
             return None;
@@ -584,8 +649,8 @@ impl<F: FieldBuffer> Echelon<F> {
     /// Logical columns that became recovered during the most recent
     /// absorption.
     ///
-    /// The slice is cleared by the next [`Self::absorb`] or
-    /// [`Self::advance_prefix`] call.
+    /// The slice is cleared by the next [`Self::absorb`], [`Self::absorb_unit`],
+    /// or [`Self::advance_prefix`] call with a nonzero count.
     #[must_use]
     pub fn newly_recovered_columns(&self) -> &[usize] {
         &self.newly_recovered
@@ -593,8 +658,8 @@ impl<F: FieldBuffer> Echelon<F> {
 
     /// Variables that became recovered during the most recent absorption.
     ///
-    /// The list is cleared by the next [`Self::absorb`] or
-    /// [`Self::advance_prefix`] call.
+    /// The list is cleared by the next [`Self::absorb`], [`Self::absorb_unit`],
+    /// or [`Self::advance_prefix`] call with a nonzero count.
     pub fn newly_recovered(&self) -> impl Iterator<Item = (usize, &[u8])> + '_ {
         self.newly_recovered.iter().filter_map(|&column| {
             let physical = self.logical_to_physical(column);

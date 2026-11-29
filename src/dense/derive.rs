@@ -19,8 +19,8 @@
 
 use fgf::{Elem, FieldBuffer, FieldElem, ops};
 
-use crate::SolveError;
 use crate::dense::{Matrix, Ple};
+use crate::{InconsistentError, SingularError};
 
 /// Reusable workspace for [`Ple::solve_into`].
 ///
@@ -73,8 +73,15 @@ impl<F: FieldBuffer> Ple<F> {
     ///
     /// Panics if the decomposed matrix is not square.
     #[must_use]
+    #[track_caller]
     pub fn det(&self) -> Elem<F> {
-        assert_eq!(self.rows(), self.cols(), "det requires a square matrix");
+        assert_eq!(
+            self.rows(),
+            self.cols(),
+            "Ple::det: matrix is {}x{}, not square",
+            self.rows(),
+            self.cols()
+        );
         if self.rank() < self.rows() {
             return Elem::<F>::ZERO;
         }
@@ -100,11 +107,16 @@ impl<F: FieldBuffer> Ple<F> {
     /// # Panics
     ///
     /// Panics unless `out` is `m × n`.
+    #[track_caller]
     pub fn rref_into(&self, out: &mut Matrix<F>) {
         assert_eq!(
             (out.rows(), out.cols()),
             (self.rows(), self.cols()),
-            "rref output shape mismatch"
+            "Ple::rref_into: output is {}x{}, expected {}x{}",
+            out.rows(),
+            out.cols(),
+            self.rows(),
+            self.cols()
         );
         let (rows, rank) = (self.rows(), self.rank());
         for row in 0..rows {
@@ -149,12 +161,17 @@ impl<F: FieldBuffer> Ple<F> {
     /// # Panics
     ///
     /// Panics unless `out` is `n × (n - rank)`.
+    #[track_caller]
     pub fn right_kernel_into(&self, out: &mut Matrix<F>) {
         let (cols, rank) = (self.cols(), self.rank());
         assert_eq!(
             (out.rows(), out.cols()),
             (cols, cols - rank),
-            "kernel output shape mismatch"
+            "Ple::right_kernel_into: output is {}x{}, expected {}x{}",
+            out.rows(),
+            out.cols(),
+            cols,
+            cols - rank
         );
         let lu = self.lu_matrix();
         for row in 0..cols {
@@ -179,8 +196,7 @@ impl<F: FieldBuffer> Ple<F> {
         }
         // x = Q·z: un-permute the solution entries, one row permutation for
         // the whole basis matrix.
-        out.apply_row_perm_inv(self.q_perm())
-            .expect("row count matches by construction");
+        out.apply_row_perm_inv(self.q_perm());
     }
 
     /// Solves `A·x = b` for `b` (`m × s`), writing `x` (`n × s`).
@@ -190,31 +206,48 @@ impl<F: FieldBuffer> Ple<F> {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Inconsistent`] if the system is inconsistent, naming the
-    /// first row of the eliminated system that is zero on the left and
-    /// nonzero on the right; `out` is left untouched in that case.
+    /// [`InconsistentError`] if the system has no solution. `row` indexes an
+    /// original row of `A` that contradicts the equations the solver kept as
+    /// its basis; which inconsistent row is reported is unspecified. `out`
+    /// is left untouched in that case.
     ///
     /// # Panics
     ///
     /// Panics unless `rhs` is `m × s` and `out` is `n × s` for some `s`.
+    #[track_caller]
     pub fn solve_into(
         &self,
         rhs: &Matrix<F>,
         out: &mut Matrix<F>,
         scratch: &mut SolveScratch<F>,
-    ) -> Result<(), SolveError> {
+    ) -> Result<(), InconsistentError> {
         let (rows, cols, rank) = (self.rows(), self.cols(), self.rank());
-        assert_eq!(rhs.rows(), rows, "right-hand side row mismatch");
-        assert_eq!(out.rows(), cols, "solution row mismatch");
-        assert_eq!(rhs.cols(), out.cols(), "solution column mismatch");
+        assert_eq!(
+            rhs.rows(),
+            rows,
+            "Ple::solve_into: right-hand side has {} rows, expected {rows}",
+            rhs.rows()
+        );
+        assert_eq!(
+            out.rows(),
+            cols,
+            "Ple::solve_into: solution has {} rows, expected {cols}",
+            out.rows()
+        );
+        assert_eq!(
+            rhs.cols(),
+            out.cols(),
+            "Ple::solve_into: right-hand side has {} columns, solution has {}",
+            rhs.cols(),
+            out.cols()
+        );
         let nrhs = rhs.cols();
         let lu = self.lu_matrix();
         let ws = scratch.ensure(rows, nrhs);
         for row in 0..rows {
             ws.row_mut(row).copy_from_slice(rhs.row(row));
         }
-        ws.apply_row_perm(self.p_perm())
-            .expect("row count matches by construction");
+        ws.apply_row_perm(self.p_perm());
         // Forward substitution through the unit triangle L: b̂ = L⁻¹(P·b).
         for row in 0..rows {
             let top = row.min(rank);
@@ -230,7 +263,9 @@ impl<F: FieldBuffer> Ple<F> {
         // Consistency: the eliminated tail rows must vanish on the right too.
         for row in rank..rows {
             if !ops::is_zero::<F>(ws.row(row)) {
-                return Err(SolveError::Inconsistent { row });
+                return Err(InconsistentError {
+                    row: self.p_perm().image_at(row),
+                });
             }
         }
         // Back substitution through U into the permuted solution order.
@@ -252,8 +287,7 @@ impl<F: FieldBuffer> Ple<F> {
                 ops::mul_assign::<F>(out.row_mut(piv), pivot.inv());
             }
         }
-        out.apply_row_perm_inv(self.q_perm())
-            .expect("row count matches by construction");
+        out.apply_row_perm_inv(self.q_perm());
         Ok(())
     }
 
@@ -261,23 +295,32 @@ impl<F: FieldBuffer> Ple<F> {
     ///
     /// # Errors
     ///
-    /// [`SolveError::Singular`] with the found rank and the order if the
-    /// matrix is rank-deficient; `out` is left untouched in that case.
+    /// [`SingularError`] with the found rank and the order if the matrix is
+    /// rank-deficient; `out` is left untouched in that case.
     ///
     /// # Panics
     ///
     /// Panics unless the decomposed matrix and `out` are square of order `n`.
-    pub fn inverse_into(&self, out: &mut Matrix<F>) -> Result<(), SolveError> {
-        assert_eq!(self.rows(), self.cols(), "inverse requires a square matrix");
+    #[track_caller]
+    pub fn inverse_into(&self, out: &mut Matrix<F>) -> Result<(), SingularError> {
+        assert_eq!(
+            self.rows(),
+            self.cols(),
+            "Ple::inverse_into: matrix is {}x{}, not square",
+            self.rows(),
+            self.cols()
+        );
         let order = self.rows();
         assert_eq!(
             (out.rows(), out.cols()),
             (order, order),
-            "inverse output shape mismatch"
+            "Ple::inverse_into: output is {}x{}, expected {order}x{order}",
+            out.rows(),
+            out.cols()
         );
         let rank = self.rank();
         if rank < order {
-            return Err(SolveError::Singular { rank, order });
+            return Err(SingularError { rank, order });
         }
         let lu = self.lu_matrix();
         // out := I, then X = Q·U⁻¹·L⁻¹·P applied in place.
@@ -285,8 +328,7 @@ impl<F: FieldBuffer> Ple<F> {
             out.row_mut(row).fill(0);
             out.set(row, row, Elem::<F>::ONE);
         }
-        out.apply_row_perm(self.p_perm())
-            .expect("row count matches by construction");
+        out.apply_row_perm(self.p_perm());
         for row in 0..order {
             for src in 0..row {
                 let factor = lu.get(row, src);
@@ -311,8 +353,7 @@ impl<F: FieldBuffer> Ple<F> {
                 ops::mul_assign::<F>(out.row_mut(piv), pivot.inv());
             }
         }
-        out.apply_row_perm_inv(self.q_perm())
-            .expect("row count matches by construction");
+        out.apply_row_perm_inv(self.q_perm());
         Ok(())
     }
 }

@@ -17,11 +17,11 @@ use alloc::vec::Vec;
 
 pub(crate) struct ColumnIndex {
     /// Start of each column's span in `data`.
-    start: Vec<u32>,
+    start: Vec<usize>,
     /// Live entries in each column's span.
-    len: Vec<u32>,
+    len: Vec<usize>,
     /// Capacity of each column's span.
-    cap: Vec<u32>,
+    cap: Vec<usize>,
     data: Vec<u32>,
 }
 
@@ -70,7 +70,7 @@ impl ColumnIndex {
         self.start.reserve(cols);
         self.cap.clear();
         self.cap.reserve(cols);
-        let mut offset = 0u32;
+        let mut offset = 0usize;
         for column in 0..cols {
             let count = self.len[column];
             let capacity = count + count / 4 + 1;
@@ -78,8 +78,8 @@ impl ColumnIndex {
             self.cap.push(capacity);
             offset += capacity;
         }
-        if self.data.len() < offset as usize {
-            self.data.resize(offset as usize, 0);
+        if self.data.len() < offset {
+            self.data.resize(offset, 0);
         }
         self.clear();
     }
@@ -87,40 +87,37 @@ impl ColumnIndex {
     /// Writes one counted entry during the second build pass.
     pub(crate) fn place(&mut self, column: usize, row: u32) {
         let at = self.start[column] + self.len[column];
-        self.data[at as usize] = row;
+        self.data[at] = row;
         self.len[column] += 1;
     }
+
     /// The number of rows listed under `column`.
     pub(crate) fn len(&self, column: usize) -> usize {
-        self.len[column] as usize
+        self.len[column]
     }
 
     /// The `index`-th row listed under `column`.
     pub(crate) fn entry(&self, column: usize, index: usize) -> u32 {
-        self.data[self.start[column] as usize + index]
+        self.data[self.start[column] + index]
     }
 
     /// Lists `row` under `column`, moving the column's span to a fresh
     /// doubled one at the end of the buffer if it is full.
     pub(crate) fn push(&mut self, column: usize, row: u32) {
-        let (start, len, cap) = (
-            self.start[column] as usize,
-            self.len[column] as usize,
-            self.cap[column] as usize,
-        );
+        let (start, len, cap) = (self.start[column], self.len[column], self.cap[column]);
         if len == cap {
             let grown = (cap * 2).max(4);
-            let moved = self.data.len() as u32;
+            let moved = self.data.len();
             self.data.reserve(grown);
             for index in 0..len {
                 let value = self.data[start + index];
                 self.data.push(value);
             }
-            self.data.resize(moved as usize + grown, 0);
+            self.data.resize(moved + grown, 0);
             self.start[column] = moved;
-            self.cap[column] = grown as u32;
+            self.cap[column] = grown;
         }
-        let at = self.start[column] as usize + len;
+        let at = self.start[column] + len;
         self.data[at] = row;
         self.len[column] += 1;
     }

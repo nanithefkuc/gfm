@@ -56,8 +56,22 @@ impl Perm {
     ///
     /// Panics if `i` or `j` is out of range, or if `j < i` (a LAPACK-style
     /// list swaps each position with itself or a later one).
+    #[track_caller]
     pub fn record_swap(&mut self, i: usize, j: usize) {
-        assert!(i < self.swap.len() && i <= j && j < self.swap.len());
+        assert!(
+            i < self.swap.len(),
+            "Perm::record_swap: step {i} out of bounds for {} positions",
+            self.swap.len()
+        );
+        assert!(
+            j < self.swap.len(),
+            "Perm::record_swap: position {j} out of bounds for {} positions",
+            self.swap.len()
+        );
+        assert!(
+            i <= j,
+            "Perm::record_swap: step {i} must not follow position {j}"
+        );
         self.swap[i] = j;
     }
 
@@ -67,8 +81,15 @@ impl Perm {
     /// # Panics
     ///
     /// Panics if `v.len() != self.len()`.
+    #[track_caller]
     pub fn apply<T>(&self, v: &mut [T]) {
-        assert_eq!(v.len(), self.swap.len());
+        assert_eq!(
+            v.len(),
+            self.swap.len(),
+            "Perm::apply: slice length {} does not match {} positions",
+            v.len(),
+            self.swap.len()
+        );
         for (i, &j) in self.swap.iter().enumerate() {
             v.swap(i, j);
         }
@@ -81,8 +102,15 @@ impl Perm {
     /// # Panics
     ///
     /// Panics if `v.len() != self.len()`.
+    #[track_caller]
     pub fn apply_inv<T>(&self, v: &mut [T]) {
-        assert_eq!(v.len(), self.swap.len());
+        assert_eq!(
+            v.len(),
+            self.swap.len(),
+            "Perm::apply_inv: slice length {} does not match {} positions",
+            v.len(),
+            self.swap.len()
+        );
         for (i, &j) in self.swap.iter().enumerate().rev() {
             v.swap(i, j);
         }
@@ -98,8 +126,15 @@ impl Perm {
     ///
     /// Panics if the two permutations differ in length.
     #[must_use]
+    #[track_caller]
     pub fn compose(&self, then: &Self) -> Self {
-        assert_eq!(self.swap.len(), then.swap.len());
+        assert_eq!(
+            self.swap.len(),
+            then.swap.len(),
+            "Perm::compose: lengths {} and {} differ",
+            self.swap.len(),
+            then.swap.len()
+        );
         let n = self.swap.len();
         // Explicit image of each: after applying `p` to (0..n), position `x`
         // holds the original index `img[x]`.
@@ -137,8 +172,13 @@ impl Perm {
     ///
     /// Panics if `position >= self.len()`.
     #[must_use]
+    #[track_caller]
     pub fn image_at(&self, position: usize) -> usize {
-        assert!(position < self.swap.len(), "position out of bounds");
+        assert!(
+            position < self.swap.len(),
+            "Perm::image_at: position {position} out of bounds for {} positions",
+            self.swap.len()
+        );
         let mut pos = position;
         for (i, &j) in self.swap.iter().enumerate().rev() {
             if pos == i {

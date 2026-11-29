@@ -35,4 +35,4 @@ mod inspection;
 pub mod internals;
 mod row_ops;
 
-pub use error::{GeometryError, SolveError};
+pub use error::{CapacityError, InconsistentError, SingularError};
