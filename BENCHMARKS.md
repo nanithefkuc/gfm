@@ -15,20 +15,13 @@ comparisons. Paired cells are independent per-host measurements, written
 
 | Setting | Value |
 | --- | --- |
-| Crate | `gfm` 2.0.0 working tree on `v2/tuning`, `fgf = "=4.1.0"` |
+| Crate | `gfm` 2.0.0 at `6f1ebc1` on `v2/tuning`, `fgf = "=4.1.0"` |
 | Dependencies | Criterion 0.8.2, Rayon 1.12.0 |
 | Build | `--all-features`, thin LTO, one codegen unit, no custom `RUSTFLAGS` |
 | Serial threads | `RAYON_NUM_THREADS=1`, pinned to CPU 3 on both hosts |
 | Resolved field backend | `V3GfniCrypto` on 258V; `V4x` on `zbox` (both for `gf8b`, `gf8d`, `gf16`, `gf32`, `gf64`) |
-| Aggregation | Median of 3 per-run Criterion medians (`pub-1`..`pub-3`) for `hybrid`, `dense_ple_full_rank_*`, `bits_ple`, and `small_matrix_*`; one Criterion run (10 samples) for `rfc_scale`, `parallel`, and the crossover sweeps |
+| Aggregation | Median of 3 per-run Criterion medians (`pub-1`..`pub-3`) for `hybrid`, `dense_ple_full_rank_*`, `bits_ple`, and `small_matrix_*`; one Criterion run (10 samples) for `rfc_scale` |
 | Precision | Three significant figures |
-
-Parallel worker placement is recorded separately from the serial campaign:
-the parallel row-update measurements are unpinned across all 8 logical CPUs
-of the Core Ultra 7 258V, with `FEC_GOLDEN_CORE` and `RAYON_NUM_THREADS`
-unset and explicit `ThreadPoolBuilder` pools of 1, 2, 4, and 8 threads.
-`zbox` is a single-core isolated host and has no parallel placement
-measurement.
 
 ## Hybrid versus dense solve
 
@@ -134,37 +127,7 @@ RFC 6330 codec measurements.
 The 56403/108 row is the `lt_hdpc_deferred_b108` case, a fixed 108-row band;
 the 56403/2828 row is the shaped `8 + columns / 20` band.
 
-## Parallel row update
-
-Separate from the serial campaign: unpinned Core Ultra 7 258V, 8 logical
-CPUs, explicit Rayon pools. `zbox` is single-core isolated and reports `-`.
-
-### Threshold (`64 KiB`..`8 MiB`)
-
-Contiguous `mul_add` over one row; the parallel arms call the chunk splitter
-directly, bypassing the `PAR_MIN_BYTES` short-circuit.
-
-| Contiguous bytes | `Gf8B` serial (µs) | `Gf8B` 4 threads (µs) | `Gf8B` 8 threads (µs) | `Gf8D` serial (µs) | `Gf8D` 4 threads (µs) | `Gf8D` 8 threads (µs) | `zbox` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 65536 | 1.54 | 9.52 | 9.33 | 1.72 | 9.19 | 9.82 | - |
-| 131072 | 3.57 | 14.2 | 11.6 | 3.43 | 12.7 | 12.4 | - |
-| 262144 | 7.14 | 18.5 | 14.9 | 8.28 | 18.8 | 16.8 | - |
-| 524288 | 13.4 | 18.8 | 22.5 | 12.7 | 24.2 | 27.2 | - |
-| 1048576 | 27.2 | 38.9 | 37.5 | 29.6 | 36.5 | 42.5 | - |
-| 2097152 | 153 | 70.9 | 61.2 | 127 | 71.2 | 66.7 | - |
-| 4194304 | 286 | 182 | 120 | 338 | 177 | 131 | - |
-| 8388608 | 629 | 417 | 273 | 747 | 423 | 286 | - |
-
-### Thread scaling at 8 MiB
-
-| Threads | `Gf8B` (ms) | `Gf8B` `zbox` | `Gf8D` (ms) | `Gf8D` `zbox` |
-| --- | --- | --- | --- | --- |
-| 1 | 0.567 | - | 0.556 | - |
-| 2 | 0.328 | - | 0.387 | - |
-| 4 | 0.256 | - | 0.424 | - |
-| 8 | 0.266 | - | 0.275 | - |
-
-## Algorithm selections and crossovers (2026-11-29, `fgf` 4.1.0)
+## Retained algorithm selections (2026-11-29, `fgf` 4.1.0)
 
 | Selection | Location | Kind | Retained value |
 | --- | --- | --- | --- |
@@ -176,59 +139,10 @@ directly, bypassing the `PAR_MIN_BYTES` short-circuit.
 | `RELEASE_LANES` | `src/hybrid/solve.rs` | fixed structural bound | 64, the `u64` bitmask width; not a measured crossover |
 | `STACK_GATHER` | `src/incremental/echelon.rs` | fixed structural bound | 64, the stack buffer capacity; not a measured crossover |
 
-### `panel_width`
-
-Full-rank decomposition with an explicit panel width of 1 (unblocked AXPY)
-against 64. Times are µs, `Lunar Lake/zbox`.
-
-| Order | Field | Unblocked | `blocked_64` |
-| --- | --- | --- | --- |
-| 32 | `Gf8B` | 15.2/24.9 | 9.55/15.2 |
-| 64 | `Gf8B` | 60.3/96.8 | 37.1/60.0 |
-| 128 | `Gf8B` | 234/386 | 214/356 |
-| 256 | `Gf8B` | 990/1560 | 1040/1530 |
-| 32 | `Gf8D` | 15.3/24.7 | 9.31/15.3 |
-| 64 | `Gf8D` | 56.7/96.9 | 37.3/61.3 |
-| 128 | `Gf8D` | 237/384 | 211/352 |
-| 256 | `Gf8D` | 995/1550 | 1160/1540 |
-| 32 | `Gf16` | 27.4/32.5 | 16.4/20.8 |
-| 64 | `Gf16` | 104/133 | 68.3/85.6 |
-| 128 | `Gf16` | 429/538 | 397/485 |
-| 256 | `Gf16` | 1810/2260 | 1770/2170 |
-
-The retained shared bound is 128: `blocked_64` is lower at every measured
-order through 128. At 256 the comparison is mixed — unblocked is lower for
-both fields on 258V, while `zbox` and both `Gf16` hosts favor `blocked_64` —
-so 256 does not extend the shared bound.
-
-Noise controls at order 128, unblocked, on the same fixture class. Times are
-µs, `Lunar Lake/zbox`.
-
-| Field | `control_a` | `control_b` |
-| --- | --- | --- |
-| `Gf8B` | 242/386 | 239/388 |
-| `Gf8D` | 255/385 | 255/383 |
-| `Gf16` | 418/539 | 417/537 |
-
-### `M4RI_CROSSOVER` and `SLAB_WIDTH`
-
-`bits::Ple` decomposition, plain bulk mode against M4RI. Both arms use
-`SLAB_WIDTH` 8; the sweep selects the bulk mode at 192. Times are µs,
-`Lunar Lake/zbox`.
-
-| Order | Plain | M4RI |
-| --- | --- | --- |
-| 64 | 19.1/28.8 | 30.5/43.3 |
-| 128 | 74.5/143 | 94.0/156 |
-| 160 | 144/251 | 148/256 |
-| 192 | 240/381 | 228/365 |
-| 224 | 372/538 | 341/496 |
-| 256 | 501/717 | 467/640 |
-| 384 | 1270/1700 | 1070/1390 |
-| 512 | 2310/3060 | 1860/2410 |
-| 1024 | 9620/12600 | 7500/9420 |
-
-Plain is lower at 160 on both hosts; M4RI is lower at 192 on both.
+The internal tuning-twin sweeps behind these selections — `benches/tuning.rs`
+`dense_dispatch_*` / `bits_m4ri` and `benches/parallel.rs` — are kept out of
+this public record by policy; their reproduction commands appear under
+[Reproduction](#reproduction).
 
 ### `SmallMatrix` and `Hybrid::use_small`
 
@@ -237,12 +151,6 @@ both measured octet presentations on both hosts. `SmallMatrix` is lower at
 every measured order, and the compact path is restricted to `K <= 64` and
 `is_measured_octet::<F>()`; every other presentation takes the general
 decomposition.
-
-### `PAR_MIN_BYTES`
-
-From the threshold table: at 1 MiB the serial kernel is faster than both
-parallel arms for `Gf8B` and `Gf8D` on the unpinned 258V; at 2 MiB the
-4-thread and 8-thread arms are faster. The retained bound is 2 MiB.
 
 ## Rank against computer-algebra libraries (2026-09-20)
 
@@ -315,8 +223,8 @@ public-path cases for the remaining operations.
 ## Reproduction
 
 Set `FEC_GOLDEN_CORE` to the host's pinned core and run from the crate root.
-The regression runs save three baselines; the scale, parallel, and crossover
-runs save one.
+The regression runs save three baselines; the scale and tuning-twin runs save
+one.
 
 ```sh
 export FEC_GOLDEN_CORE=<cpu> RAYON_NUM_THREADS=1

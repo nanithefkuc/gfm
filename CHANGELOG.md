@@ -71,14 +71,10 @@ All notable changes to this project are documented here. The format follows
   `FieldBuffer` — including one-byte prime residues, Normal/Cantor GF(2^8),
   and sub-octet binary fields — takes the value-correct general path.
   [#25](https://github.com/nanithefkuc/gfm/issues/25).
-- Algorithm crossovers and tuned geometry are re-validated on
-  `fgf = "=4.1.0"` across `V3GfniCrypto` (Core Ultra 7 258V) and `V4x`
-  (Core i5-1135G7): dense panel blocking extends to order 128 on both
-  backends for `Gf8B`, `Gf8D`, and `Gf16`, the GF(2) M4RI table crossover
-  moves to order 192, and the `SmallMatrix` (`K <= 64`) and 2 MiB parallel
-  row-update thresholds are retained. The benchmark harness duplicate
-  identifiers are repaired, and full-rank dense, `Gf8D`, `bits::Ple`, and
-  parallel-crossover records are added to `BENCHMARKS.md`.
+- Dense panel blocking extends to order 128 on `V3GfniCrypto` and `V4x` for
+  `Gf8B`, `Gf8D`, and `Gf16`, and the GF(2) M4RI table crossover moves to
+  order 192; compact `SmallMatrix` (`K <= 64`) and 2 MiB parallel row-update
+  thresholds are retained after re-validation on `fgf = "=4.1.0"`.
   [#25](https://github.com/nanithefkuc/gfm/issues/25).
 - **Breaking:** `SmallMatrix` checks its order bound `K <= 64` at compile time
   instead of panicking at construction; move larger orders to `Ple`.

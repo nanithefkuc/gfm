@@ -169,4 +169,12 @@ fn forced_parallel_row_dispatch_matches_field_kernel() {
         .unwrap();
     pool.install(|| gfm::internals::row_ops::mul_add_parallel::<Gf8D>(&mut parallel, factor, &src));
     assert_eq!(parallel, serial);
+
+    // An empty row has no chunks to schedule; the multiworker path must
+    // return without asking the pool for zero-byte chunks.
+    pool.install(|| {
+        let mut empty: [u8; 0] = [];
+        gfm::internals::row_ops::mul_add_parallel::<Gf8D>(&mut empty, factor, &[]);
+        assert!(empty.is_empty());
+    });
 }

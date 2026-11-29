@@ -69,6 +69,9 @@ fn mul_add_parallel_named<F: FieldBuffer>(
         dst.len(),
         F::BYTES
     );
+    if dst.is_empty() {
+        return;
+    }
     let elements = dst.len() / F::BYTES;
     let chunk_elements = elements.div_ceil(threads);
     let chunk_bytes = chunk_elements * F::BYTES;
