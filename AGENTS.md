@@ -185,7 +185,7 @@ detection, ordering, and the process-startup downgrade-only `SIMD_BACKEND`
 request. Do not add a second detector, override, or cache.
 
 `crate.just` declares `v4x v3_gfni_crypto v3 v2 scalar`, the x86-64 tiers
-`fgf` 4.1.0 routes; `v4x` needs the `simd512` feature, which the all-feature
+`fgf` routes; `v4x` needs the `simd512` feature, which the all-feature
 sweep enables. This is a requested sweep, not proof those tiers executed:
 unsupported requests can fall back.
 Record resolved field backends when collecting measurements. The fingerprint
