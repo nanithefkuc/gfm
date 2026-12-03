@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+## [2.1.1] - 2026-12-03
+
+### Changed
+
+- Pin `fgf = "=4.2.1"`. Consumers with a direct `fgf` dependency must match
+  that pin.
+
 ## [2.1.0] - 2026-12-02
 
 ### Changed
