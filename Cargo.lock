@@ -206,9 +206,9 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
 name = "fgf"
-version = "4.2.1"
+version = "4.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbd9a8241261eecb82d9ea705084e3f4f46cad780e4cf97e31925c22ba65ba63"
+checksum = "e8c0d58267063732c1b25cc0f28eaccdbff40e2c97b4d1d0be3a939a584a5b38"
 dependencies = [
  "archmage",
  "simdispatch",
@@ -222,7 +222,7 @@ checksum = "ef25905e51abafe4dcea6c15fec58c57b601cdbd0ee53d22ea1d3016c587d39b"
 
 [[package]]
 name = "gfm"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "criterion",
  "fgf",

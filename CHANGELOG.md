@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+## [2.2.0] - 2026-12-04
+
+### Added
+
+- Explicit `alloc` feature forwarding `fgf/alloc`. The crate remains `no_std`
+  plus `alloc` — matrix storage allocates and `extern crate alloc` stays
+  unconditional — and `alloc` does not require `std`; `std` now implies it.
+  [#41](https://github.com/nanithefkuc/gfm/issues/41).
+
+### Changed
+
+- Pin `fgf = "=4.3.0"`. Consumers with a direct `fgf` dependency must match
+  that pin. [#41](https://github.com/nanithefkuc/gfm/issues/41).
+
 ## [2.1.1] - 2026-12-03
 
 ### Changed

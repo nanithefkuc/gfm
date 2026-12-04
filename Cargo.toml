@@ -1,6 +1,6 @@
 [package]
 name = "gfm"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2024"
 rust-version = "1.93"
 autotests = false
@@ -24,7 +24,12 @@ include = [
 
 [features]
 default = ["std", "simd"]
-std = ["fgf/std"]
+# gfm is always `no_std` plus `alloc`: matrix storage allocates, and `extern
+# crate alloc` in `lib.rs` is unconditional. The feature forwards to
+# `fgf/alloc` so the field dependency compiles its allocator-using surface
+# together with this crate's; it does not require `std`.
+alloc = ["fgf/alloc"]
+std = ["alloc", "fgf/std"]
 # Runtime-dispatched SIMD through fgf's kernels. Implies std: fgf's backend
 # cache is a LazyLock, and a simd-without-std combination would compile and
 # silently run scalar.
@@ -44,7 +49,7 @@ internals = []
 # at an exact release: a floating dependency is a format-break risk when the
 # dependency feeds wire bytes, and the exact pin keeps one copy resolving
 # across the ecosystem consumers.
-fgf = { version = "=4.2.1", default-features = false }
+fgf = { version = "=4.3.0", default-features = false }
 rayon = { version = "=1.12.0", optional = true }
 
 [dev-dependencies]

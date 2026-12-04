@@ -39,16 +39,16 @@ same `fgf` release as the library so field types match:
 
 ```toml
 [dependencies]
-gfm = "=2.1.1"
-fgf = "=4.2.1"
+gfm = "=2.2.0"
+fgf = "=4.3.0"
 ```
 
 For portable `no_std` execution, matrix storage still requires `alloc`:
 
 ```toml
 [dependencies]
-gfm = { version = "=2.1.1", default-features = false }
-fgf = { version = "=4.2.1", default-features = false }
+gfm = { version = "=2.2.0", default-features = false }
+fgf = { version = "=4.3.0", default-features = false }
 ```
 
 ## Quick start
@@ -139,15 +139,18 @@ input validation, storage reuse, and solution access.
 | Feature | Effect |
 | --- | --- |
 | default | enables `std` and runtime-dispatched `simd` |
-| `std` | enables `fgf` runtime support |
+| `alloc` | forwards `fgf/alloc`; does not require `std` |
+| `std` | enables `fgf` runtime support; implies `alloc` |
 | `simd` | enables `fgf` architecture kernels; implies `std` |
 | `simd512` | enables `fgf`'s AVX-512 kernels on capable x86-64 hosts; implies `simd` |
 | `parallel` | optional Rayon symbol-axis row updates; implies `std` and is off by default |
 | `internals` | re-export-only facade of implementation types and tuning APIs |
 
-Without default features, the crate uses `no_std` plus `alloc` and portable
-kernels. There is no separate `alloc` feature: owning matrices allocate.
-Nothing behind `internals` is a compatibility promise; those APIs may change
+The crate is always `no_std` plus `alloc`: owning matrices allocate, and
+`extern crate alloc` is unconditional. Enabling `alloc` compiles `fgf`'s
+allocator-using surface alongside this crate's; it does not require `std`.
+Without default features, portable kernels serve every operation. Nothing
+behind `internals` is a compatibility promise; those APIs may change
 or disappear in any release.
 
 ## Platforms and backends
