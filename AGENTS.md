@@ -88,8 +88,10 @@ a runtime dependency.
 
 The runtime dependency set is exact-pinned `fgf` and optional `rayon`.
 `simd` implies `std`; `parallel` implies `std` and is off by default.
-Without default features the crate uses `no_std` plus `alloc`; owning matrix
-storage still allocates. Do not introduce `std` outside its functional gate.
+The crate is always `no_std` plus `alloc`: owning matrix storage allocates and
+`extern crate alloc` is unconditional. The explicit `alloc` feature forwards
+`fgf/alloc` without requiring `std`, and `std` implies it. Do not introduce
+`std` outside its functional gate.
 
 ## Public API surface
 

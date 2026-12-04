@@ -17,7 +17,7 @@ API_PATHS_MODE := 'enforce'
 # Every Cargo feature except `default` and `internals`; `_api-generate` fails
 # when it disagrees with the manifest, so a new feature cannot drop out of the
 # `all` inventory cell.
-API_STABLE_FEATURES := 'parallel,simd,simd512,std'
+API_STABLE_FEATURES := 'alloc,parallel,simd,simd512,std'
 
 # Backend tiers fgf 4.1.0 routes on x86-64, strongest first. `just test-tiers`
 # and `just cover` re-run once per tier, because dispatch resolves one backend
