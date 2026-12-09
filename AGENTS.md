@@ -21,11 +21,10 @@ Run all build, test, and benchmark commands on a remote compute node (`U1`);
 run `just --list` for the exact recipe surface:
 
 - `just doctor` — verify required tools and MSRV (`1.93`, edition 2024).
-- `just test [ARGS]` / `just test-tiers` — host tests, or every tier in `v4x v3_gfni_crypto v3 v2 scalar`.
-- `just features` — no-default, default, and all-feature test matrix.
-- `just validate` — full PR gate (lint, deps, doc, features, tiers, unsafe check, ≥95% coverage).
-- `just api` / `just api-update` — check or regenerate the committed `api/` inventory (regenerate only inside an authorized API change).
-- `just bench` — crate benchmarks (pin to `ETALE_CORE` under `etale-bench` per `B2`).
+- `just test [ARGS]` / `just test tiers` — host tests, or every tier in `v4x v3_gfni_crypto v3 v2 scalar`.
+- `just validate` / `just validate <check>` — full PR gate or single check (`lint`, `doc`, `deps`, `features`, `miri`, `coverage`, `api`, `msrv`, `cross`, `package`, `publish-dry`).
+- `just api-update` — regenerate the committed `api/` inventory (only inside an authorized API change).
+- `just bench <mode> [ARGS]` — crate benchmarks (pin to `ETALE_CORE` under `etale-bench` per `B2`).
 
 Normal `cargo` commands are fine for fast inner-loop work.
 
