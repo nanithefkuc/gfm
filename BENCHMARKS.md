@@ -4,14 +4,14 @@ Public API timings. Two campaigns are recorded: the current 2026-11-29
 `gfm` 2.0.0 / `fgf` 4.1.0 campaign and the 2026-09-20 `gfm` 1.0.0 / `fgf`
 1.1.1 campaign retained for its low-rank dense and computer-algebra
 comparisons. Paired cells are independent per-host measurements, written
-`Lunar Lake/zbox`, not paired ratios. `-` means unavailable.
+`Lunar Lake/Tiger Lake`, not paired ratios. `-` means unavailable.
 
 ## Environment (2026-11-29, `fgf` 4.1.0)
 
 | Host | CPU | Operating system | Rust | Pinned CPU |
 | --- | --- | --- | --- | --- |
 | Lunar Lake | Intel Core Ultra 7 258V | Arch Linux, Linux 7.3.6-arch1-1 | 1.99.1 (58cf8f9c3 2026-10-13) | 3, `taskset -c 3`, not isolated |
-| Tiger Lake (`zbox`) | Intel Core i5-1135G7 | Arch Linux, Linux 7.2.7-arch1-1 | 1.98.1 (48a229cea 2026-09-01) | 3, `nosmt` + `isolcpus=3`, locked 3.0 GHz |
+| Tiger Lake | Intel Core i5-1135G7 | Arch Linux, Linux 7.2.7-arch1-1 | 1.98.1 (48a229cea 2026-09-01) | 3, `nosmt` + `isolcpus=3`, locked 3.0 GHz |
 
 | Setting | Value |
 | --- | --- |
@@ -19,7 +19,7 @@ comparisons. Paired cells are independent per-host measurements, written
 | Dependencies | Criterion 0.8.2, Rayon 1.12.0 |
 | Build | `--all-features`, thin LTO, one codegen unit, no custom `RUSTFLAGS` |
 | Serial threads | `RAYON_NUM_THREADS=1`, pinned to CPU 3 on both hosts |
-| Resolved field backend | `V3GfniCrypto` on 258V; `V4x` on `zbox` (both for `gf8b`, `gf8d`, `gf16`, `gf32`, `gf64`) |
+| Resolved field backend | `V3GfniCrypto` on Lunar Lake; `V4x` on Tiger Lake (both for `gf8b`, `gf8d`, `gf16`, `gf32`, `gf64`) |
 | Aggregation | Median of 3 per-run Criterion medians (`pub-1`..`pub-3`) for `hybrid`, `dense_ple_full_rank_*`, `bits_ple`, and `small_matrix_*`; one Criterion run (10 samples) for `rfc_scale` |
 | Precision | Three significant figures |
 
@@ -220,12 +220,12 @@ public-path cases for the remaining operations.
 
 ## Reproduction
 
-Set `FEC_GOLDEN_CORE` to the host's pinned core and run from the crate root.
+Set `ETALE_CORE` to the host's pinned core and run from the crate root.
 The regression runs save three baselines; the scale and tuning-twin runs save
 one.
 
 ```sh
-export FEC_GOLDEN_CORE=<cpu> RAYON_NUM_THREADS=1
+export ETALE_CORE=<cpu> RAYON_NUM_THREADS=1
 for run in 1 2 3; do
     just _bench-run hybrid --noplot --save-baseline "pub-$run"
     just _bench-run tuning --noplot --save-baseline "pub-$run" \
@@ -236,7 +236,7 @@ just _bench-run tuning --noplot --save-baseline fgf410-1 \
     "'^(dense_dispatch_|bits_m4ri/)'"
 
 # Parallel placement: unpinned, all 8 logical CPUs, explicit pools.
-unset FEC_GOLDEN_CORE RAYON_NUM_THREADS
+unset ETALE_CORE RAYON_NUM_THREADS
 just _bench-run parallel --noplot --save-baseline fgf410-1
 ```
 
