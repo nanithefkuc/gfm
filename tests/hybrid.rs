@@ -11,8 +11,7 @@
 
 mod common;
 
-use common::draw;
-use common::{Gf8B, Gf8D, Gf16};
+use common::{Gf8B, Gf8D, Gf16, draw};
 use fgf::{Elem, FieldBuffer, FieldElem};
 use gfm::InconsistentError;
 use gfm::dense::{Matrix, Ple, SolveScratch};
@@ -52,8 +51,8 @@ impl<F: FieldBuffer> System<F> {
         out
     }
 
-    /// Adds a row with the given coefficients, and a right-hand side induced
-    /// by the true solution `x` (so the system stays consistent).
+    /// Adds a row with the given coefficients and a right-hand side induced by
+    /// the true solution `x`, so the system stays consistent.
     fn push_consistent(&mut self, support: Vec<u32>, coeffs: Vec<Elem<F>>, x: &[Vec<Elem<F>>]) {
         let mut rhs = vec![Elem::<F>::ZERO; self.sym];
         for (&c, &co) in support.iter().zip(&coeffs) {
@@ -106,6 +105,7 @@ impl<F: FieldBuffer> System<F> {
         true
     }
 }
+
 impl<F: FieldBuffer> SparseEquationSource<F> for System<F> {
     fn for_each_equation(&self, visit: &mut impl FnMut(SparseEquation<'_, F>)) {
         for (support, coeffs, rhs) in &self.rows {
@@ -155,6 +155,29 @@ fn support(n: usize, weight: usize, st: &mut u64) -> Vec<u32> {
     cols
 }
 
+/// Pushes `m` random consistent binary rows over `sys.n` columns; each row's
+/// weight is drawn by `w`.
+fn push_random_binary_rows<F: FieldBuffer>(
+    sys: &mut System<F>,
+    m: usize,
+    w: impl Fn(&mut u64) -> usize,
+    x: &[Vec<Elem<F>>],
+    st: &mut u64,
+) {
+    for _ in 0..m {
+        let sup = support(sys.n, w(st), st);
+        let coeffs = vec![Elem::<F>::ONE; sup.len()];
+        sys.push_consistent(sup, coeffs, x);
+    }
+}
+
+/// Pushes `n` unit rows pinning each column to its planted value.
+fn push_identity_rows<F: FieldBuffer>(sys: &mut System<F>, x: &[Vec<Elem<F>>]) {
+    for column in 0..sys.n {
+        sys.push_consistent(vec![column as u32], vec![Elem::<F>::ONE], x);
+    }
+}
+
 /// The packed payload induced by `support`/`coeffs` at the true solution `x`,
 /// for tests that push rows straight into a `Hybrid`.
 fn payload(support: &[u32], coeffs: &[E], x: &[Vec<E>], sym: usize) -> Vec<u8> {
@@ -167,12 +190,6 @@ fn payload(support: &[u32], coeffs: &[E], x: &[Vec<E>], sym: usize) -> Vec<u8> {
     System::<Gf8B>::pack(&rhs)
 }
 
-/// The same payload for a support whose coefficients are all one.
-fn unit_payload(support: &[u32], x: &[Vec<E>], sym: usize) -> Vec<u8> {
-    let coeffs = vec![E::ONE; support.len()];
-    payload(support, &coeffs, x, sym)
-}
-
 /// The oracle system behind explicit `(support, coeffs)` rows: the same
 /// equations, with right-hand sides induced by the true solution `x`.
 fn system_of(n: usize, sym: usize, rows: &[(Vec<u32>, Vec<E>)], x: &[Vec<E>]) -> System<Gf8B> {
@@ -183,19 +200,60 @@ fn system_of(n: usize, sym: usize, rows: &[(Vec<u32>, Vec<E>)], x: &[Vec<E>]) ->
     sys
 }
 
-/// The same, for supports whose coefficients are all one.
-fn binary_system_of(n: usize, sym: usize, supports: &[Vec<u32>], x: &[Vec<E>]) -> System<Gf8B> {
-    let rows: Vec<(Vec<u32>, Vec<E>)> = supports
-        .iter()
-        .map(|support| (support.clone(), vec![E::ONE; support.len()]))
-        .collect();
-    system_of(n, sym, &rows, x)
-}
-
 fn read_row<F: FieldBuffer>(bytes: &[u8], sym: usize) -> Vec<Elem<F>> {
     (0..sym)
         .map(|s| F::decode(&bytes[s * F::BYTES..(s + 1) * F::BYTES]))
         .collect()
+}
+
+/// The seam each row enters the solver through; tests pin the ingress they
+/// exercise. `Mixed` is what `extend_equations` does: binary for all-one rows,
+/// field otherwise.
+#[derive(Clone, Copy)]
+enum Ingress {
+    Binary,
+    Field,
+    Mixed,
+}
+
+/// Builds a solver with `rows` pushed through `ingress`, payloads induced by
+/// the true solution `x`.
+fn hybrid_from_rows(
+    n: usize,
+    sym: usize,
+    rows: &[(Vec<u32>, Vec<E>)],
+    ingress: Ingress,
+    x: &[Vec<E>],
+) -> Hybrid<Gf8B> {
+    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
+    for (support, coeffs) in rows {
+        let rhs = payload(support, coeffs, x, sym);
+        match ingress {
+            Ingress::Binary => hybrid.push_binary_row(support, &rhs),
+            Ingress::Field => hybrid.push_field_row(support, coeffs, &rhs),
+            Ingress::Mixed => {
+                if coeffs.iter().all(|c| c.is_one()) {
+                    hybrid.push_binary_row(support, &rhs);
+                } else {
+                    hybrid.push_field_row(support, coeffs, &rhs);
+                }
+            }
+        }
+    }
+    hybrid
+}
+
+/// Solves `rows` through `ingress` and checks the planted solution against the
+/// dense oracle.
+fn assert_rows_match_ple(
+    n: usize,
+    sym: usize,
+    rows: &[(Vec<u32>, Vec<E>)],
+    ingress: Ingress,
+    x: &[Vec<E>],
+) {
+    let solved = hybrid_from_rows(n, sym, rows, ingress, x).solve();
+    assert_solution_matches_ple(&system_of(n, sym, rows, x), &solved, Some(x));
 }
 
 /// Dense-`Ple` reference: rank, consistency, solution, and the columns whose
@@ -216,11 +274,11 @@ fn ple_reference<F: FieldBuffer>(sys: &System<F>) -> (usize, bool, Option<Matrix
     }
 }
 
-/// The whole property, on one already-solved system: the inconsistency
-/// verdict, the rank, that the answer satisfies every original equation,
-/// determinedness column by column, the value of every determined column —
-/// and, when the planted solution is supplied, that every determined column
-/// reads that planted value back exactly.
+/// The whole property, on one already-solved system: the inconsistency verdict,
+/// the rank, that the answer satisfies every original equation, determinedness
+/// column by column, the value of every determined column — and, when the
+/// planted solution is supplied, that every determined column reads that
+/// planted value back exactly.
 fn assert_solution_matches_ple<F: FieldBuffer>(
     sys: &System<F>,
     solved: &Result<gfm::hybrid::Solution<F>, InconsistentError>,
@@ -278,12 +336,40 @@ fn assert_matches_ple<F: FieldBuffer>(sys: &System<F>) {
     assert_matches_ple_with(sys, &[])
 }
 
-/// The whole property, on one system whose `initial_inactive` columns start
-/// in the inactive set.
+/// The whole property, on one system whose `initial_inactive` columns start in
+/// the inactive set.
 fn assert_matches_ple_with<F: FieldBuffer>(sys: &System<F>, initial_inactive: &[u32]) {
     let mut hybrid = sys.build_hybrid_with(initial_inactive);
     let solved = hybrid.solve();
     assert_solution_matches_ple(sys, &solved, None);
+}
+
+/// Asserts every column of `solved` reads the planted value `x` exactly.
+fn assert_reads_planted(solved: &gfm::hybrid::Solution<Gf8B>, x: &[Vec<E>], n: usize, sym: usize) {
+    for c in 0..n {
+        let mut expected = vec![0u8; sym];
+        for s in 0..sym {
+            Gf8B::encode(&mut expected[s..=s], x[c][s]);
+        }
+        assert_eq!(solved.value(c), &expected[..], "column {c}");
+    }
+}
+
+/// Asserts two solutions of the same system agree on rank, determinedness, and
+/// the value of every determined column. Undetermined columns hold a
+/// schedule-dependent particular solution, so their values are not compared.
+fn assert_agree_on_determined<F: FieldBuffer>(
+    left: &gfm::hybrid::Solution<F>,
+    right: &gfm::hybrid::Solution<F>,
+    n: usize,
+) {
+    assert_eq!(left.rank(), right.rank());
+    for column in 0..n {
+        assert_eq!(left.is_determined(column), right.is_determined(column));
+        if left.is_determined(column) {
+            assert_eq!(left.value(column), right.value(column));
+        }
+    }
 }
 
 #[test]
@@ -295,11 +381,7 @@ fn random_sparse_matches_ple() {
         let sym = 1 + draw(&mut st, 3);
         let x = random_solution::<Gf8B>(n, sym, seed ^ 0x1234);
         let mut sys = System::<Gf8B>::new(n, sym);
-        for _ in 0..m {
-            let w = 1 + draw(&mut st, 5);
-            let sup = support(n, w, &mut st);
-            sys.push_consistent(sup.clone(), vec![Elem::<Gf8B>::ONE; sup.len()], &x);
-        }
+        push_random_binary_rows(&mut sys, m, |st| 1 + draw(st, 5), &x, &mut st);
         assert_matches_ple(&sys);
     }
 }
@@ -313,10 +395,7 @@ fn ldpc_shaped_matches_ple() {
         let sym = 2;
         let x = random_solution::<Gf8B>(n, sym, seed);
         let mut sys = System::<Gf8B>::new(n, sym);
-        for _ in 0..(n + n / 2) {
-            let sup = support(n, 3, &mut st);
-            sys.push_consistent(sup.clone(), vec![Elem::<Gf8B>::ONE; sup.len()], &x);
-        }
+        push_random_binary_rows(&mut sys, n + n / 2, |_| 3, &x, &mut st);
         assert_matches_ple(&sys);
     }
 }
@@ -344,13 +423,11 @@ fn stopping_set_shaped_matches_ple() {
             let mut sup = vec![a, b, outside];
             sup.sort_unstable();
             sup.dedup();
-            sys.push_consistent(sup.clone(), vec![Elem::<Gf8B>::ONE; sup.len()], &x);
+            let coeffs = vec![Elem::<Gf8B>::ONE; sup.len()];
+            sys.push_consistent(sup, coeffs, &x);
         }
         // Plenty of light rows elsewhere for overall solvability.
-        for _ in 0..n {
-            let sup = support(n, 2, &mut st);
-            sys.push_consistent(sup.clone(), vec![Elem::<Gf8B>::ONE; sup.len()], &x);
-        }
+        push_random_binary_rows(&mut sys, n, |_| 2, &x, &mut st);
         assert_matches_ple(&sys);
     }
 }
@@ -364,10 +441,7 @@ fn field_band_matches_ple() {
         let sym = 2;
         let x = random_solution::<Gf8B>(n, sym, seed);
         let mut sys = System::<Gf8B>::new(n, sym);
-        for _ in 0..n {
-            let sup = support(n, 3, &mut st);
-            sys.push_consistent(sup.clone(), vec![Elem::<Gf8B>::ONE; sup.len()], &x);
-        }
+        push_random_binary_rows(&mut sys, n, |_| 3, &x, &mut st);
         // A few dense field rows over all columns.
         for _ in 0..6 {
             let sup: Vec<u32> = (0..n as u32).collect();
@@ -385,10 +459,9 @@ fn field_band_matches_ple() {
 
 #[test]
 fn compact_dispatch_covers_max_order() {
-    // A = J + 3I at odd order 65 is nonsingular in characteristic two:
-    // J is one on the all-ones vector and zero on the sum-zero subspace,
-    // while 3I shifts both eigenvalues away from zero. Every coefficient is
-    // nonzero, so peeling inactivates 64 columns before the final pivot.
+    // A = J + 3I at odd order 65 is nonsingular in characteristic two: every
+    // coefficient is nonzero, so peeling inactivates 64 columns before the
+    // final pivot.
     let n = 65;
     let sym = 2;
     let x = random_solution::<Gf8B>(n, sym, 0x64_C0FF);
@@ -416,10 +489,7 @@ fn inconsistent_systems_are_rejected() {
         let sym = 2;
         let x = random_solution::<Gf8B>(n, sym, seed);
         let mut sys = System::<Gf8B>::new(n, sym);
-        for _ in 0..(n + 5) {
-            let sup = support(n, 3, &mut st);
-            sys.push_consistent(sup.clone(), vec![Elem::<Gf8B>::ONE; sup.len()], &x);
-        }
+        push_random_binary_rows(&mut sys, n + 5, |_| 3, &x, &mut st);
         // Duplicate an existing row's coefficients with a corrupted RHS.
         let (sup, co, mut rhs) = sys.rows[0].clone();
         rhs[0] ^= 0xFF;
@@ -436,11 +506,7 @@ fn wider_field_matches_ple() {
         let sym = 2;
         let x = random_solution::<Gf16>(n, sym, seed);
         let mut sys = System::<Gf16>::new(n, sym);
-        for _ in 0..(n + 8) {
-            let w = 1 + draw(&mut st, 4);
-            let sup = support(n, w, &mut st);
-            sys.push_consistent(sup.clone(), vec![Elem::<Gf16>::ONE; sup.len()], &x);
-        }
+        push_random_binary_rows(&mut sys, n + 8, |st| 1 + draw(st, 4), &x, &mut st);
         assert_matches_ple(&sys);
     }
 }
@@ -449,26 +515,21 @@ fn wider_field_matches_ple() {
 fn identity_system_solves_exactly() {
     let (n, sym) = (5usize, 3usize);
     let x = random_solution::<Gf8B>(n, sym, 0x1D);
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    for c in 0..n {
-        hybrid.push_binary_row(&[c as u32], &payload(&[c as u32], &[E::ONE], &x, sym));
-    }
-    let solved = hybrid.solve().unwrap();
+    let rows: Vec<(Vec<u32>, Vec<E>)> = (0..n).map(|c| (vec![c as u32], vec![E::ONE])).collect();
+    let solved = hybrid_from_rows(n, sym, &rows, Ingress::Binary, &x)
+        .solve()
+        .unwrap();
     assert_eq!(solved.rank(), n);
     assert!(solved.is_full_rank());
     for c in 0..n {
         assert!(solved.is_determined(c));
-        let mut expected = vec![0u8; sym];
-        for s in 0..sym {
-            Gf8B::encode(&mut expected[s..=s], x[c][s]);
-        }
-        assert_eq!(solved.value(c), &expected[..]);
     }
+    assert_reads_planted(&solved, &x, n, sym);
 }
 
 /// Duplicate equations force cancelled pivot probes: the column index still
-/// lists rows whose entries already cancelled, and those probes change
-/// nothing observable.
+/// lists rows whose entries already cancelled, and those probes change nothing
+/// observable.
 #[test]
 fn duplicate_rows_leave_rank_solution_and_determinedness() {
     let (n, sym) = (24usize, 3usize);
@@ -476,28 +537,16 @@ fn duplicate_rows_leave_rank_solution_and_determinedness() {
     let mut st = 0xD402u64;
     let mut rows: Vec<(Vec<u32>, Vec<E>)> = Vec::new();
     for _ in 0..(n + 10) {
-        let w = 1 + draw(&mut st, 4);
-        let mut cols = Vec::new();
-        while cols.len() < w {
-            let c = draw(&mut st, n) as u32;
-            if !cols.contains(&c) {
-                cols.push(c);
-            }
-        }
-        cols.sort_unstable();
-        rows.push((cols.clone(), vec![E::ONE; cols.len()]));
+        let cols = support(n, 1 + draw(&mut st, 4), &mut st);
+        let coeffs = vec![E::ONE; cols.len()];
+        rows.push((cols, coeffs));
     }
-    // Duplicate the first six rows verbatim: every duplicate's entries
-    // cancel against the original during elimination.
+    // Duplicate the first six rows verbatim: every duplicate's entries cancel
+    // against the original during elimination.
     for i in 0..6 {
         rows.push(rows[i].clone());
     }
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    for (support, coeffs) in &rows {
-        hybrid.push_binary_row(support, &payload(support, coeffs, &x, sym));
-    }
-    let solved = hybrid.solve();
-    assert_solution_matches_ple(&system_of(n, sym, &rows, &x), &solved, Some(&x));
+    assert_rows_match_ple(n, sym, &rows, Ingress::Binary, &x);
 }
 
 /// Field rows whose supports nest force merges past every input weight and
@@ -508,9 +557,9 @@ fn nested_field_rows_match_ple() {
     let x = random_solution::<Gf8B>(n, sym, 0xD411);
     let alpha = Gf8B::decode(&[0x1B]);
     let beta = Gf8B::decode(&[0x36]);
-    // Nested supports: each row contains the previous one plus a fresh
-    // column, so merges widen past every input weight and later probes
-    // revisit cancelled entries.
+    // Nested supports: each row contains the previous one plus a fresh column,
+    // so merges widen past every input weight and later probes revisit
+    // cancelled entries.
     let mut rows: Vec<(Vec<u32>, Vec<E>)> = Vec::new();
     for k in 2..=10 {
         let support: Vec<u32> = (0..k as u32).collect();
@@ -522,12 +571,7 @@ fn nested_field_rows_match_ple() {
     for c in 0..n {
         rows.push((vec![c as u32], vec![E::ONE]));
     }
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    for (support, coeffs) in &rows {
-        hybrid.push_field_row(support, coeffs, &payload(support, coeffs, &x, sym));
-    }
-    let solved = hybrid.solve();
-    assert_solution_matches_ple(&system_of(n, sym, &rows, &x), &solved, Some(&x));
+    assert_rows_match_ple(n, sym, &rows, Ingress::Field, &x);
 }
 
 /// One dense field row sharing its columns with many binary rows: the same
@@ -539,46 +583,29 @@ fn dense_row_over_binaries_matches_ple() {
     let mut st = 0xD422u64;
     let mut rows: Vec<(Vec<u32>, Vec<E>)> = Vec::new();
     for _ in 0..(n + 4) {
-        let w = 2 + draw(&mut st, 3);
-        let mut cols = Vec::new();
-        while cols.len() < w {
-            let c = draw(&mut st, n) as u32;
-            if !cols.contains(&c) {
-                cols.push(c);
-            }
-        }
-        cols.sort_unstable();
-        rows.push((cols.clone(), vec![E::ONE; cols.len()]));
+        let cols = support(n, 2 + draw(&mut st, 3), &mut st);
+        let coeffs = vec![E::ONE; cols.len()];
+        rows.push((cols, coeffs));
     }
-    // A full-width field row: after inactivation its entries migrate to
-    // frozen words, and later probes revisit them.
+    // A full-width field row: after inactivation its entries migrate to frozen
+    // words, and later probes revisit them.
     let support: Vec<u32> = (0..n as u32).collect();
     let coeffs: Vec<E> = (0..n)
         .map(|i| Gf8B::decode(&[0x01 + (i as u8 % 0x7F) + 1]))
         .collect();
     rows.push((support, coeffs));
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    for (support, coeffs) in &rows {
-        if coeffs.iter().all(|c| c.is_one()) {
-            hybrid.push_binary_row(support, &payload(support, coeffs, &x, sym));
-        } else {
-            hybrid.push_field_row(support, coeffs, &payload(support, coeffs, &x, sym));
-        }
-    }
-    let solved = hybrid.solve();
-    assert_solution_matches_ple(&system_of(n, sym, &rows, &x), &solved, Some(&x));
+    assert_rows_match_ple(n, sym, &rows, Ingress::Mixed, &x);
 }
 
 #[test]
 fn field_rows_with_distant_inactivation_match_ple() {
     // Two field rows on disjoint pairs plus identities elsewhere: the first
-    // weight-2 edge inactivates a column the other field row never touches,
-    // so its queue entry is re-parked at the same weight.
+    // weight-2 edge inactivates a column the other field row never touches, so
+    // its queue entry is re-parked at the same weight.
     let (n, sym) = (8usize, 2usize);
     let x = random_solution::<Gf8B>(n, sym, 0x4C);
     let (alpha, beta) = (Gf8B::decode(&[0x1B]), Gf8B::decode(&[0x36]));
     let (gamma, delta) = (Gf8B::decode(&[0x5D]), Gf8B::decode(&[0xA6]));
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
     let rows: Vec<(Vec<u32>, Vec<E>)> = vec![
         (vec![0, 1], vec![alpha, beta]),
         (vec![2, 3], vec![gamma, delta]),
@@ -589,10 +616,7 @@ fn field_rows_with_distant_inactivation_match_ple() {
         (vec![6], vec![E::ONE]),
         (vec![7], vec![E::ONE]),
     ];
-    for (support, coeffs) in &rows {
-        hybrid.push_field_row(support, coeffs, &payload(support, coeffs, &x, sym));
-    }
-    let solved = hybrid.solve();
+    let solved = hybrid_from_rows(n, sym, &rows, Ingress::Field, &x).solve();
     assert_solution_matches_ple(&system_of(n, sym, &rows, &x), &solved, Some(&x));
     assert!(solved.unwrap().is_full_rank());
 }
@@ -617,50 +641,34 @@ fn field_pivot_with_frozen_entries_matches_ple() {
         &[0, 1, 2, 3],
         &payload(&[0, 1, 2, 3], &[E::ONE; 4], &x, sym),
     );
-    for c in 0..n {
-        hybrid.push_binary_row(&[c as u32], &payload(&[c as u32], &[E::ONE], &x, sym));
+    let rows: Vec<(Vec<u32>, Vec<E>)> = (0..n).map(|c| (vec![c as u32], vec![E::ONE])).collect();
+    for (support, coeffs) in &rows {
+        hybrid.push_binary_row(support, &payload(support, coeffs, &x, sym));
     }
     let solved = hybrid.solve().unwrap();
     assert!(solved.is_full_rank());
-    for c in 0..n {
-        let mut expected = vec![0u8; sym];
-        for s in 0..sym {
-            Gf8B::encode(&mut expected[s..=s], x[c][s]);
-        }
-        assert_eq!(solved.value(c), &expected[..], "column {c}");
-    }
+    assert_reads_planted(&solved, &x, n, sym);
 }
 
-/// A rank-deficient band: the dense block is singular, so the kernel lift
-/// runs and undetermined columns read zero.
+/// A rank-deficient band: the dense block is singular, so the kernel lift runs
+/// and undetermined columns read zero.
 #[test]
 fn rank_deficient_band_reports_rank_and_zero_free_columns() {
     let (n, sym) = (14usize, 2usize);
     let x = random_solution::<Gf8B>(n, sym, 0xD431);
-    // Only columns 0..8 ever appear: rank is at most 8 and columns 8..14
-    // are free.
+    // Only columns 0..8 ever appear: rank is at most 8 and columns 8..14 are
+    // free.
     let mut st = 0xD432u64;
     let mut rows: Vec<(Vec<u32>, Vec<E>)> = Vec::new();
     for _ in 0..20 {
-        let w = 1 + draw(&mut st, 4);
-        let mut cols = Vec::new();
-        while cols.len() < w {
-            let c = draw(&mut st, 8) as u32;
-            if !cols.contains(&c) {
-                cols.push(c);
-            }
-        }
-        cols.sort_unstable();
-        rows.push((cols.clone(), vec![E::ONE; cols.len()]));
+        let cols = support(8, 1 + draw(&mut st, 4), &mut st);
+        let coeffs = vec![E::ONE; cols.len()];
+        rows.push((cols, coeffs));
     }
     let sys = system_of(n, sym, &rows, &x);
-    let (rank, _, _, determined) = ple_reference(&sys);
+    let (rank, .., determined) = ple_reference(&sys);
     assert!(rank < n, "test needs a deficient system, got rank {rank}");
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    for (support, coeffs) in &rows {
-        hybrid.push_binary_row(support, &payload(support, coeffs, &x, sym));
-    }
-    let solved = hybrid.solve();
+    let solved = hybrid_from_rows(n, sym, &rows, Ingress::Binary, &x).solve();
     assert_solution_matches_ple(&sys, &solved, Some(&x));
     let solved = solved.unwrap();
     assert!(!solved.is_full_rank());
@@ -674,26 +682,23 @@ fn rank_deficient_band_reports_rank_and_zero_free_columns() {
     }
 }
 
-/// The hot GF(2) merge: binary-on-binary elimination that cannot take the
-/// fused singleton path. A weight-two system has no weight-one row for the
-/// scheduler to peel, so it must inactivate a column before it can pivot,
-/// and the resulting elimination goes through the merge (`axpy_xor_parts`
-/// in `hybrid/sparse.rs`, called from `hybrid/solve.rs`) instead of the
-/// fused singleton branch, which needs a pivot whose active list is the
-/// pivot column alone. The supports are drawn so overlaps both cancel — a
-/// shared column drops out of the XOR — and widen — a column the
-/// destination never carried enters it and must be indexed for future
-/// pivots. The observable claim: the system solves to the same rank,
-/// determinedness, and determined values as a dense `Ple`, and the
-/// determined columns recover the planted solution.
+/// The hot GF(2) merge (`axpy_xor_parts`): binary-on-binary elimination that
+/// cannot take the fused singleton path. A weight-two system has no weight-one
+/// row to peel, so it must inactivate a column before pivoting; the supports
+/// are drawn so overlaps both cancel (a shared column drops out of the XOR)
+/// and widen (a new column enters the destination). The system must solve to
+/// the same rank, determinedness, and determined values as a dense `Ple`, and
+/// recover the planted solution.
 #[test]
 fn weight_two_systems_eliminate_through_the_hot_binary_merge() {
     let (n, sym) = (16usize, 2usize);
     let x = random_solution::<Gf8B>(n, sym, 0x60A1);
+    // Three redundant full covers of the column set (each cover sums to one
+    // equation per column, and their union keeps every column degree high
+    // enough that no inactivation strands a weight-one row), plus cross-links
+    // that each share one column with a pair above (cancels in the merge) and
+    // pair it with a distant one (widens it).
     let supports: Vec<Vec<u32>> = vec![
-        // Three redundant full covers of the column set: each cover sums
-        // to one equation per column, and their union keeps every column
-        // degree high enough that no inactivation strands a weight-one row.
         vec![0, 1],
         vec![2, 3],
         vec![4, 5],
@@ -710,8 +715,6 @@ fn weight_two_systems_eliminate_through_the_hot_binary_merge() {
         vec![5, 7],
         vec![9, 11],
         vec![13, 15],
-        // Cross-links: each shares one column with a pair above (cancels
-        // in the merge) and pairs it with a distant one (widens it).
         vec![0, 8],
         vec![1, 9],
         vec![2, 10],
@@ -728,20 +731,19 @@ fn weight_two_systems_eliminate_through_the_hot_binary_merge() {
     for support in &supports {
         assert_eq!(support.len(), 2);
     }
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    for support in &supports {
-        hybrid.push_binary_row(support, &unit_payload(support, &x, sym));
-    }
-    let solved = hybrid.solve();
-    assert_solution_matches_ple(&binary_system_of(n, sym, &supports, &x), &solved, Some(&x));
+    let rows: Vec<(Vec<u32>, Vec<E>)> = supports
+        .iter()
+        .map(|s| (s.clone(), vec![E::ONE; s.len()]))
+        .collect();
+    assert_rows_match_ple(n, sym, &rows, Ingress::Binary, &x);
 }
 
 /// The two residual `continue` arms around the merge call site are live
 /// elimination facts, not dead code: a duplicate equation leaves a stale
-/// column-index listing whose entry already cancelled, and a singleton
-/// pivot still probes rows that never carried its column. Both probes
-/// change nothing observable — rank, solution, and determinedness still
-/// match the dense oracle.
+/// column-index listing whose entry already cancelled, and a singleton pivot
+/// still probes rows that never carried its column. Both probes change nothing
+/// observable — rank, solution, and determinedness still match the dense
+/// oracle.
 #[test]
 fn stale_and_absent_pivot_probes_change_nothing() {
     let (n, sym) = (16usize, 2usize);
@@ -773,8 +775,8 @@ fn stale_and_absent_pivot_probes_change_nothing() {
         vec![7, 15],
     ];
     // A verbatim duplicate of the first equation: after the original
-    // eliminates, the copy's entry under the same pivot column has
-    // already cancelled, so the probe hits the stale-listing `continue`.
+    // eliminates, the copy's entry under the same pivot column has already
+    // cancelled, so the probe hits the stale-listing `continue`.
     supports.push(supports[0].clone());
     // Weight-one rows on columns the singleton branch never pivots: their
     // listings stay live under other columns and probe pivots they do not
@@ -783,37 +785,32 @@ fn stale_and_absent_pivot_probes_change_nothing() {
     supports.push(vec![15]);
     assert_eq!(supports.len(), 27);
 
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    for support in &supports {
-        hybrid.push_binary_row(support, &unit_payload(support, &x, sym));
-    }
-    let solved = hybrid.solve();
-    assert_solution_matches_ple(&binary_system_of(n, sym, &supports, &x), &solved, Some(&x));
+    let rows: Vec<(Vec<u32>, Vec<E>)> = supports
+        .iter()
+        .map(|s| (s.clone(), vec![E::ONE; s.len()]))
+        .collect();
+    assert_rows_match_ple(n, sym, &rows, Ingress::Binary, &x);
 }
 
-/// The cold list-merge path (`axpy_coeffs_slices` in `hybrid/sparse.rs`):
-/// a field coefficient on a binary row widens it, and the widened row's
-/// later elimination against a binary pivot merges explicit coefficients
-/// through the out-of-place path. The widened update is observable: the
-/// system still solves to the same rank, determinedness, and determined
-/// values as a dense `Ple` over the same equations.
+/// The cold list-merge path (`axpy_coeffs_slices`): a field coefficient on a
+/// binary row widens it, and the widened row's later elimination against a
+/// binary pivot merges explicit coefficients through the out-of-place path. The
+/// system still solves to the same rank, determinedness, and determined values
+/// as a dense `Ple` over the same equations.
 #[test]
 fn widened_rows_merge_through_the_cold_list_path() {
     let (n, sym) = (16usize, 2usize);
     let x = random_solution::<Gf8B>(n, sym, 0x60C3);
     let alpha = Gf8B::decode(&[0x1B]);
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    // A field row whose coefficients force the binary rows it touches to
-    // widen: elimination against it leaves packed rows carrying explicit
-    // coefficients, and their later binary-pivot merges run cold.
+    // A field row whose coefficients force the binary rows it touches to widen:
+    // elimination against it leaves packed rows carrying explicit coefficients,
+    // and their later binary-pivot merges run cold.
     let field_support: Vec<u32> = (0..8u32).collect();
     let field_coeffs: Vec<E> = (0..8)
         .map(|i| if i % 2 == 0 { alpha } else { E::ONE })
         .collect();
-    let field_payload = payload(&field_support, &field_coeffs, &x, sym);
-    hybrid.push_field_row(&field_support, &field_coeffs, &field_payload);
-    // Binary rows overlapping the field row's support and reaching past
-    // it: the merge both cancels shared columns and widens past them.
+    // Binary rows overlapping the field row's support and reaching past it: the
+    // merge both cancels shared columns and widens past them.
     let binary_supports: Vec<Vec<u32>> = vec![
         vec![0, 8],
         vec![1, 9],
@@ -832,35 +829,29 @@ fn widened_rows_merge_through_the_cold_list_path() {
         vec![4, 5],
         vec![6, 7],
     ];
-    for support in &binary_supports {
-        hybrid.push_binary_row(support, &unit_payload(support, &x, sym));
-    }
-    let solved = hybrid.solve();
-
     let mut rows: Vec<(Vec<u32>, Vec<E>)> = vec![(field_support, field_coeffs)];
     rows.extend(
         binary_supports
             .iter()
             .map(|support| (support.clone(), vec![E::ONE; support.len()])),
     );
-    assert_solution_matches_ple(&system_of(n, sym, &rows, &x), &solved, Some(&x));
+    assert_rows_match_ple(n, sym, &rows, Ingress::Mixed, &x);
 }
 
-/// The frozen-word half of the hot merge (`xor_frozen` in
-/// `hybrid/sparse.rs`) only runs once columns have been inactivated into
-/// bit words: a weight-two system with a scheduled inactivation merges
-/// frozen words wholesale, including a word that fully cancels. The
-/// observable claim is the same dense-`Ple` agreement, plus the reported
-/// schedule showing the inactivation the frozen path requires.
+/// The frozen-word half of the hot merge (`xor_frozen`) only runs once columns
+/// have been inactivated into bit words: a weight-two system with a scheduled
+/// inactivation merges frozen words wholesale, including a word that fully
+/// cancels. The observable claim is the same dense-`Ple` agreement, plus the
+/// reported schedule showing the inactivation the frozen path requires.
 #[test]
 fn frozen_word_merge_matches_ple() {
     let (n, sym) = (24usize, 2usize);
     let x = random_solution::<Gf8B>(n, sym, 0x60D4);
-    // A stopping-set cluster over columns 0..6: every row touching the
-    // cluster touches at least two of it, so weight-one peeling stalls
-    // and the schedule inactivates before it can pivot. Rows pair cluster
-    // columns with outside ones, so frozen words accumulate several
-    // ordinals and later merges XOR multi-word spans.
+    // A stopping-set cluster over columns 0..6: every row touching the cluster
+    // touches at least two of it, so weight-one peeling stalls and the schedule
+    // inactivates before it can pivot. Rows pair cluster columns with outside
+    // ones, so frozen words accumulate several ordinals and later merges XOR
+    // multi-word spans.
     let cluster: Vec<u32> = (0..6u32).collect();
     let mut supports: Vec<Vec<u32>> = Vec::new();
     for i in 0..6u32 {
@@ -881,20 +872,18 @@ fn frozen_word_merge_matches_ple() {
             supports.push(vec![a, b]);
         }
     }
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    for support in &supports {
-        hybrid.push_binary_row(support, &unit_payload(support, &x, sym));
-    }
-    let (solved, stats) = hybrid.solve_reported(true).unwrap();
+    let rows: Vec<(Vec<u32>, Vec<E>)> = supports
+        .iter()
+        .map(|s| (s.clone(), vec![E::ONE; s.len()]))
+        .collect();
+    let (solved, stats) = hybrid_from_rows(n, sym, &rows, Ingress::Binary, &x)
+        .solve_reported(true)
+        .unwrap();
     assert!(
         stats.inactivations > 0,
         "the frozen path needs an inactivation"
     );
-    assert_solution_matches_ple(
-        &binary_system_of(n, sym, &supports, &x),
-        &Ok(solved),
-        Some(&x),
-    );
+    assert_solution_matches_ple(&system_of(n, sym, &rows, &x), &Ok(solved), Some(&x));
 }
 
 fn assert_same_solution<F: FieldBuffer>(
@@ -915,10 +904,7 @@ fn deferred_is_byte_identical_and_uses_fewer_row_ops() {
     let sym = 64;
     let x = random_solution::<Gf8B>(n, sym, 0xD3FE_0001);
     let mut sys = System::<Gf8B>::new(n, sym);
-    for column in 0..n {
-        let support = vec![column as u32];
-        sys.push_consistent(support.clone(), vec![Elem::<Gf8B>::ONE], &x);
-    }
+    push_identity_rows(&mut sys, &x);
     // Redundant received equations: eager application updates each duplicate;
     // deferred replay omits them from the independent dense/pivot set.
     for repeat in 0..4 {
@@ -982,18 +968,24 @@ fn rfc_degree(value: usize, columns: usize) -> usize {
 
 fn rfc_degree_system(columns: usize, seed: u64) -> System<Gf8B> {
     let mut state = seed;
-    let overhead = (columns as f64).sqrt().ceil() as usize + 8;
     let mut system = System::<Gf8B>::new(columns, 1);
+    push_rfc_lt_rows(&mut system, columns, &mut state);
+    system
+}
+
+/// Pushes RFC-degree LT rows with a zero right-hand side over `columns`
+/// columns, plus a sqrt-scale overhead.
+fn push_rfc_lt_rows(sys: &mut System<Gf8B>, columns: usize, state: &mut u64) {
+    let overhead = (columns as f64).sqrt().ceil() as usize + 8;
     for _ in 0..(columns + overhead) {
-        let degree = rfc_degree(draw(&mut state, 1 << 20), columns);
-        let support = support(columns, degree, &mut state);
-        system.rows.push((
+        let degree = rfc_degree(draw(state, 1 << 20), columns);
+        let support = support(columns, degree, state);
+        sys.rows.push((
             support.clone(),
             vec![Elem::<Gf8B>::ONE; support.len()],
             vec![0],
         ));
     }
-    system
 }
 
 #[test]
@@ -1031,9 +1023,9 @@ fn subset(n: usize, size: usize, st: &mut u64) -> Vec<u32> {
 
 #[test]
 fn initial_inactive_matches_ple() {
-    // Random sparse systems with a random pre-inactivated subset, mixing
-    // binary and field-valued rows, rectangular and rank-deficient shapes:
-    // the answer must still match a dense Ple.
+    // Random sparse systems with a random pre-inactivated subset, mixing binary
+    // and field-valued rows, rectangular and rank-deficient shapes: the answer
+    // must still match a dense Ple.
     for seed in 0..40u64 {
         let mut st = 0x6330_0000 ^ seed;
         let n = 8 + draw(&mut st, 40);
@@ -1042,8 +1034,7 @@ fn initial_inactive_matches_ple() {
         let x = random_solution::<Gf8B>(n, sym, seed ^ 0x6330);
         let mut sys = System::<Gf8B>::new(n, sym);
         for _ in 0..m {
-            let w = 1 + draw(&mut st, 5);
-            let sup = support(n, w, &mut st);
+            let sup = support(n, 1 + draw(&mut st, 5), &mut st);
             if draw(&mut st, 4) == 0 {
                 let coeffs: Vec<Elem<Gf8B>> = sup
                     .iter()
@@ -1051,7 +1042,8 @@ fn initial_inactive_matches_ple() {
                     .collect();
                 sys.push_consistent(sup, coeffs, &x);
             } else {
-                sys.push_consistent(sup.clone(), vec![Elem::<Gf8B>::ONE; sup.len()], &x);
+                let coeffs = vec![Elem::<Gf8B>::ONE; sup.len()];
+                sys.push_consistent(sup, coeffs, &x);
             }
         }
         let initial = subset(n, draw(&mut st, n + 1), &mut st);
@@ -1069,11 +1061,7 @@ fn all_initially_inactive_matches_ple() {
         let sym = 2;
         let x = random_solution::<Gf8B>(n, sym, seed);
         let mut sys = System::<Gf8B>::new(n, sym);
-        for _ in 0..(n + 3) {
-            let w = 1 + draw(&mut st, 4);
-            let sup = support(n, w, &mut st);
-            sys.push_consistent(sup.clone(), vec![Elem::<Gf8B>::ONE; sup.len()], &x);
-        }
+        push_random_binary_rows(&mut sys, n + 3, |st| 1 + draw(st, 4), &x, &mut st);
         let initial: Vec<u32> = (0..n as u32).collect();
         assert_matches_ple_with(&sys, &initial);
     }
@@ -1087,11 +1075,9 @@ fn initial_inactive_inconsistent_systems_are_rejected() {
         let sym = 1;
         let x = random_solution::<Gf8B>(n, sym, seed);
         let mut sys = System::<Gf8B>::new(n, sym);
-        for column in 0..n {
-            sys.push_consistent(vec![column as u32], vec![Elem::<Gf8B>::ONE], &x);
-        }
         // The identity rows force a unique solution; a unit row on column 0
         // with a flipped payload makes the system inconsistent.
+        push_identity_rows(&mut sys, &x);
         sys.rows.push((
             vec![0],
             vec![Elem::<Gf8B>::ONE],
@@ -1105,8 +1091,8 @@ fn initial_inactive_inconsistent_systems_are_rejected() {
 
 #[test]
 fn all_inactive_inconsistent_system_is_rejected() {
-    // Every column starts inactive, so the whole solve is the dense block;
-    // a corrupted duplicate row makes it inconsistent.
+    // Every column starts inactive, so the whole solve is the dense block; a
+    // corrupted duplicate row makes it inconsistent.
     let (n, sym) = (6usize, 2usize);
     let x = random_solution::<Gf8B>(n, sym, 0x2E);
     let initial: Vec<u32> = (0..n as u32).collect();
@@ -1127,13 +1113,8 @@ fn initial_inactive_set_is_counted_once_and_stable_across_solves() {
     let mut st = 0x0517_0001u64;
     let x = random_solution::<Gf8B>(n, sym, 0x0517_0002);
     let mut sys = System::<Gf8B>::new(n, sym);
-    for column in 0..n {
-        sys.push_consistent(vec![column as u32], vec![Elem::<Gf8B>::ONE], &x);
-    }
-    for _ in 0..n {
-        let sup = support(n, 3, &mut st);
-        sys.push_consistent(sup.clone(), vec![Elem::<Gf8B>::ONE; sup.len()], &x);
-    }
+    push_identity_rows(&mut sys, &x);
+    push_random_binary_rows(&mut sys, n, |_| 3, &x, &mut st);
     let initial: Vec<u32> = (30..n as u32).collect();
     let mut hybrid = sys.build_hybrid_with(&initial);
     let (first_solution, first) = hybrid.solve_reported(true).unwrap();
@@ -1146,23 +1127,13 @@ fn initial_inactive_set_is_counted_once_and_stable_across_solves() {
     assert_same_solution(&first_solution, &second_solution, n);
 }
 
-/// An RFC-shaped system: RFC-degree LT rows over the leading `W` columns
-/// plus a dense field-valued band over the trailing `band` columns (the
-/// HDPC shape).
+/// An RFC-shaped system: RFC-degree LT rows over the leading `W` columns plus a
+/// dense field-valued band over the trailing `band` columns (the HDPC shape).
 fn rfc_shaped_system(columns: usize, band: usize, seed: u64) -> System<Gf8B> {
     let mut state = seed;
     let lt_columns = columns - band;
-    let overhead = (lt_columns as f64).sqrt().ceil() as usize + 8;
     let mut system = System::<Gf8B>::new(columns, 1);
-    for _ in 0..(lt_columns + overhead) {
-        let degree = rfc_degree(draw(&mut state, 1 << 20), lt_columns);
-        let support = support(lt_columns, degree, &mut state);
-        system.rows.push((
-            support.clone(),
-            vec![Elem::<Gf8B>::ONE; support.len()],
-            vec![0],
-        ));
-    }
+    push_rfc_lt_rows(&mut system, lt_columns, &mut state);
     let alpha = <Gf8B as FieldBuffer>::decode(&[2]);
     for index in 0..band {
         let support: Vec<u32> = ((lt_columns + index)..columns).map(|c| c as u32).collect();
@@ -1207,22 +1178,10 @@ fn rfc_shaped_pi_initialization_keeps_sqrt_dense_block() {
 }
 
 #[test]
-#[should_panic(expected = "Hybrid::with_initial_inactive")]
-fn with_initial_inactive_rejects_unsorted() {
-    _ = Hybrid::<Gf8B>::with_initial_inactive(4, 1, &[2, 2]);
-}
-
-#[test]
-#[should_panic(expected = "Hybrid::with_initial_inactive")]
-fn with_initial_inactive_rejects_out_of_range() {
-    _ = Hybrid::<Gf8B>::with_initial_inactive(4, 1, &[4]);
-}
-
-#[test]
 fn sparse_deferred_row_matches_ple() {
     // Identity binary rows plus one sparse deferred field row on column 0:
-    // most pivots never touch a deferred lane, and the binary pivot on
-    // column 0 substitutes its own column out of the lane.
+    // most pivots never touch a deferred lane, and the binary pivot on column 0
+    // substitutes its own column out of the lane.
     let (n, sym) = (8usize, 2usize);
     let x = random_solution::<Gf8B>(n, sym, 0x3D);
     let alpha = Gf8B::decode(&[0x1B]);
@@ -1233,13 +1192,7 @@ fn sparse_deferred_row_matches_ple() {
     hybrid.push_deferred_field_row(&[0], &[alpha], &payload(&[0], &[alpha], &x, sym));
     let solved = hybrid.solve().unwrap();
     assert!(solved.is_full_rank());
-    for c in 0..n {
-        let mut expected = vec![0u8; sym];
-        for s in 0..sym {
-            Gf8B::encode(&mut expected[s..=s], x[c][s]);
-        }
-        assert_eq!(solved.value(c), &expected[..], "column {c}");
-    }
+    assert_reads_planted(&solved, &x, n, sym);
     // The eager push of the same row agrees.
     let mut eager = Hybrid::<Gf8B>::new(n, sym);
     for c in 0..n {
@@ -1247,45 +1200,33 @@ fn sparse_deferred_row_matches_ple() {
     }
     eager.push_field_row(&[0], &[alpha], &payload(&[0], &[alpha], &x, sym));
     let eager_solved = eager.solve().unwrap();
-    assert_eq!(eager_solved.rank(), solved.rank());
-    for c in 0..n {
-        assert_eq!(eager_solved.value(c), solved.value(c));
-    }
+    assert_agree_on_determined(&eager_solved, &solved, n);
 }
 
-/// Deferred wide rows over an underdetermined system: release, emit, and
-/// the kernel lift agree with the dense oracle.
+/// Deferred wide rows over an underdetermined system: release, emit, and the
+/// kernel lift agree with the dense oracle.
 #[test]
 fn deferred_rows_over_deficient_system_match_ple() {
     let (n, sym) = (18usize, 2usize);
     let x = random_solution::<Gf8B>(n, sym, 0xD441);
     let alpha = Gf8B::decode(&[0x1B]);
-    let mut rows: Vec<(Vec<u32>, Vec<E>)> = Vec::new();
-    for c in 0..10 {
-        rows.push((vec![c as u32], vec![E::ONE]));
-    }
-    // Wide deferred rows confined to columns 0..12: the system stays
-    // deficient and the release path emits over a singular block.
+    let mut rows: Vec<(Vec<u32>, Vec<E>)> =
+        (0..10).map(|c| (vec![c as u32], vec![E::ONE])).collect();
+    // Wide deferred rows confined to columns 0..12: the system stays deficient
+    // and the release path emits over a singular block.
     let mut st = 0xD442u64;
     let mut deferred: Vec<(Vec<u32>, Vec<E>)> = Vec::new();
     for _ in 0..4 {
-        let mut cols = Vec::new();
-        while cols.len() < 8 {
-            let c = draw(&mut st, 12) as u32;
-            if !cols.contains(&c) {
-                cols.push(c);
-            }
-        }
-        cols.sort_unstable();
-        deferred.push((cols.clone(), vec![alpha; cols.len()]));
+        let cols = support(12, 8, &mut st);
+        let coeffs = vec![alpha; cols.len()];
+        deferred.push((cols, coeffs));
     }
-    let mut all = rows.clone();
-    all.extend(deferred.clone());
-    let sys = system_of(n, sym, &all, &x);
+    rows.extend(deferred.clone());
+    let sys = system_of(n, sym, &rows, &x);
     let (rank, ..) = ple_reference(&sys);
     assert!(rank < n, "test needs a deficient system, got rank {rank}");
     let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    for (support, coeffs) in &rows {
+    for (support, coeffs) in &rows[..10] {
         hybrid.push_binary_row(support, &payload(support, coeffs, &x, sym));
     }
     for (support, coeffs) in &deferred {
@@ -1296,12 +1237,12 @@ fn deferred_rows_over_deficient_system_match_ple() {
 }
 
 /// Builds the solver with the last `band` rows deferred instead of eager.
-fn build_hybrid_deferring(
-    sys: &System<Gf8B>,
+fn build_hybrid_deferring<F: FieldBuffer>(
+    sys: &System<F>,
     band: usize,
     initial_inactive: &[u32],
-) -> Hybrid<Gf8B> {
-    let mut hybrid = Hybrid::<Gf8B>::with_initial_inactive(sys.n, sys.sym_len(), initial_inactive);
+) -> Hybrid<F> {
+    let mut hybrid = Hybrid::<F>::with_initial_inactive(sys.n, sys.sym_len(), initial_inactive);
     let defer_from = sys.rows.len() - band;
     for (index, (support, coeffs, rhs)) in sys.rows.iter().enumerate() {
         if index >= defer_from {
@@ -1315,41 +1256,33 @@ fn build_hybrid_deferring(
     hybrid
 }
 
-/// A system with a dense GF(2^8) band, the HDPC shape: LT-degree binary
-/// rows over the leading columns plus `band` dense field rows over all
-/// columns, with the trailing `band` columns pre-inactivated.
+/// A system with a dense GF(2^8) band, the HDPC shape: LT-degree binary rows
+/// over the leading columns plus `band` dense field rows over all columns, with
+/// the trailing `band` columns pre-inactivated.
 fn dense_band_system(
     n: usize,
     band: usize,
     seed: u64,
 ) -> (System<Gf8B>, Vec<u32>, Vec<Vec<Elem<Gf8B>>>) {
     let mut state = seed | 1;
-    let mut x = Vec::with_capacity(n);
+    let mut x: Vec<Vec<E>> = Vec::with_capacity(n);
     for _ in 0..n {
-        let mut row = Vec::with_capacity(2);
-        for _s in 0..2 {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            row.push(<Gf8B as FieldBuffer>::decode(&[(state >> 33) as u8]));
-        }
-        x.push(row);
+        x.push(
+            (0..2)
+                .map(|_| Gf8B::decode(&[draw(&mut state, 256) as u8]))
+                .collect(),
+        );
     }
     let mut sys = System::<Gf8B>::new(n, 2);
     for _ in 0..(n + 4) {
-        let w = 1 + draw(&mut state, 4);
-        let sup = support(n - band, w, &mut state);
-        sys.push_consistent(sup.clone(), vec![Elem::<Gf8B>::ONE; sup.len()], &x);
+        let sup = support(n - band, 1 + draw(&mut state, 4), &mut state);
+        let coeffs = vec![Elem::<Gf8B>::ONE; sup.len()];
+        sys.push_consistent(sup, coeffs, &x);
     }
     for _ in 0..band {
         let sup: Vec<u32> = (0..n as u32).collect();
-        let coeffs: Vec<_> = (0..n)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1);
-                <Gf8B as FieldBuffer>::decode(&[1 + (state >> 33) as u8 % 255])
-            })
+        let coeffs: Vec<E> = (0..n)
+            .map(|_| Gf8B::decode(&[1 + draw(&mut state, 256) as u8 % 255]))
             .collect();
         sys.push_consistent(sup, coeffs, &x);
     }
@@ -1359,9 +1292,9 @@ fn dense_band_system(
 
 #[test]
 fn deferred_dense_band_matches_eager_and_ple() {
-    // Deferral changes the schedule, never the answer: the deferred solve
-    // must match both the eager push and a dense Ple on rank, solution,
-    // and determinedness across mixed, deficient, and full-rank systems.
+    // Deferral changes the schedule, never the answer: the deferred solve must
+    // match both the eager push and a dense Ple on rank, solution, and
+    // determinedness across mixed, deficient, and full-rank systems.
     for seed in 0..30u64 {
         let mut st = 0xD3F3_0000 ^ seed;
         let n = 20 + draw(&mut st, 40);
@@ -1372,33 +1305,17 @@ fn deferred_dense_band_matches_eager_and_ple() {
         let deferred = build_hybrid_deferring(&sys, band, &initial)
             .solve()
             .unwrap();
-        assert_eq!(eager.rank(), deferred.rank(), "rank K seed {seed}");
-        for column in 0..n {
-            assert_eq!(
-                eager.is_determined(column),
-                deferred.is_determined(column),
-                "determined {column} seed {seed}"
-            );
-            if eager.is_determined(column) {
-                assert_eq!(
-                    eager.value(column),
-                    deferred.value(column),
-                    "col {column} seed {seed}"
-                );
-            }
-        }
+        assert_agree_on_determined(&eager, &deferred, n);
     }
 }
 
 #[test]
 fn deferred_dense_band_inconsistent_is_rejected() {
     let (mut sys, initial, x) = dense_band_system(24, 4, 0x1C_0001);
-    // Identity rows pin the true solution; a deferred row with a
-    // poisoned payload contradicts it, and the post-release
-    // verification must catch the inconsistency.
-    for column in 0..sys.n {
-        sys.push_consistent(vec![column as u32], vec![Elem::<Gf8B>::ONE], &x);
-    }
+    // Identity rows pin the true solution; a deferred row with a poisoned
+    // payload contradicts it, and the post-release verification must catch the
+    // inconsistency.
+    push_identity_rows(&mut sys, &x);
     let mut poisoned = vec![0u8; sys.sym_len()];
     poisoned[0] ^= 1;
     sys.rows.push((
@@ -1424,8 +1341,8 @@ fn deferred_rows_are_counted_and_releases_are_stable() {
 #[test]
 fn more_than_lane_width_deferred_rows_still_solve() {
     // The batched release processes deferred rows in lane groups of the
-    // accumulator width; a wider dense band must still match the dense
-    // Ple, across group boundaries.
+    // accumulator width; a wider dense band must still match the dense Ple,
+    // across group boundaries.
     for seed in 0..6u64 {
         let mut st = 0x0FF_0000 ^ seed;
         let band = 65 + draw(&mut st, 8);
@@ -1436,45 +1353,29 @@ fn more_than_lane_width_deferred_rows_still_solve() {
         let deferred = build_hybrid_deferring(&sys, band, &initial)
             .solve()
             .unwrap();
-        assert_eq!(eager.rank(), deferred.rank());
-        for column in 0..n {
-            assert_eq!(eager.is_determined(column), deferred.is_determined(column));
-            if eager.is_determined(column) {
-                assert_eq!(eager.value(column), deferred.value(column));
-            }
-        }
+        assert_agree_on_determined(&eager, &deferred, n);
     }
 }
 
-/// The allocation-free reported solve answers exactly like the allocating
-/// one on the same system under the same reduction setting.
+/// The allocation-free reported solve answers exactly like the allocating one
+/// on the same system under the same reduction setting.
 #[test]
 fn solve_into_reported_matches_solve_reported() {
     let (n, sym) = (16usize, 3usize);
     let x = random_solution::<Gf8B>(n, sym, 0x9A);
-    let build = |hybrid: &mut Hybrid<Gf8B>| {
-        let mut st = 0x9A00u64;
-        for _ in 0..(n + 6) {
-            let w = 1 + draw(&mut st, 4);
-            let mut cols = Vec::new();
-            while cols.len() < w {
-                let c = draw(&mut st, n) as u32;
-                if !cols.contains(&c) {
-                    cols.push(c);
-                }
-            }
-            cols.sort_unstable();
-            let coeffs = vec![E::ONE; cols.len()];
-            hybrid.push_binary_row(&cols, &payload(&cols, &coeffs, &x, sym));
-        }
-    };
+    let mut st = 0x9A00u64;
+    let mut rows: Vec<(Vec<u32>, Vec<E>)> = Vec::new();
+    for _ in 0..(n + 6) {
+        let cols = support(n, 1 + draw(&mut st, 4), &mut st);
+        let coeffs = vec![E::ONE; cols.len()];
+        rows.push((cols, coeffs));
+    }
 
-    let mut allocating = Hybrid::<Gf8B>::new(n, sym);
-    build(&mut allocating);
-    let (expected_solution, expected_stats) = allocating.solve_reported(true).unwrap();
+    let (expected_solution, expected_stats) = hybrid_from_rows(n, sym, &rows, Ingress::Binary, &x)
+        .solve_reported(true)
+        .unwrap();
 
-    let mut in_place = Hybrid::<Gf8B>::new(n, sym);
-    build(&mut in_place);
+    let mut in_place = hybrid_from_rows(n, sym, &rows, Ingress::Binary, &x);
     let mut values = Matrix::<Gf8B>::zeros(n, sym).unwrap();
     let mut determined = vec![false; n];
     let stats = in_place
@@ -1524,14 +1425,14 @@ fn replayed_solve_matches_a_fresh_solve() {
     }
 }
 
-/// The replay path verifies the rows outside the independent set against
-/// the new payloads, so it rejects exactly what a fresh solve rejects.
+/// The replay path verifies the rows outside the independent set against the
+/// new payloads, so it rejects exactly what a fresh solve rejects.
 #[test]
 fn replayed_solve_reports_the_same_inconsistency() {
     let (n, band) = (60usize, 6usize);
     let (mut sys, initial, _x) = dense_band_system(n, band, 0x4E9A_0033);
-    // A duplicate of the first equation: redundant while its payload
-    // agrees, contradictory the moment it does not.
+    // A duplicate of the first equation: redundant while its payload agrees,
+    // contradictory the moment it does not.
     let (support, coeffs, _) = sys.rows[0].clone();
     sys.rows.push((support, coeffs, sys.rows[0].2.clone()));
     let duplicate = sys.rows.len() - 1;
@@ -1556,9 +1457,9 @@ fn replayed_solve_reports_the_same_inconsistency() {
     }
 }
 
-/// The single-threaded Rayon boundary behind `internals`: with a
-/// two-megabyte row the dispatcher would parallelize, but a one-thread
-/// pool takes the serial fallback — and the arithmetic is identical.
+/// The single-threaded Rayon boundary behind `internals`: with a two-megabyte
+/// row the dispatcher would parallelize, but a one-thread pool takes the serial
+/// fallback — and the arithmetic is identical.
 #[cfg(feature = "parallel")]
 #[test]
 fn single_thread_pool_takes_the_serial_row_update() {
@@ -1589,8 +1490,8 @@ fn single_thread_pool_takes_the_serial_row_update() {
 }
 
 /// A narrow system with wide binary rows: column listings stay non-singleton,
-/// so binary pivots merge through the packed XOR path instead of the
-/// singleton peel.
+/// so binary pivots merge through the packed XOR path instead of the singleton
+/// peel.
 #[test]
 fn narrow_binary_system_merges_through_the_packed_xor_path() {
     let (n, sym) = (5usize, 2usize);
@@ -1606,12 +1507,7 @@ fn narrow_binary_system_merges_through_the_packed_xor_path() {
     .iter()
     .map(|support| (support.clone(), vec![E::ONE; support.len()]))
     .collect();
-    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
-    for (support, _) in &rows {
-        hybrid.push_binary_row(support, &unit_payload(support, &x, sym));
-    }
-    let solved = hybrid.solve();
-    assert_solution_matches_ple(&system_of(n, sym, &rows, &x), &solved, Some(&x));
+    assert_rows_match_ple(n, sym, &rows, Ingress::Binary, &x);
 }
 
 /// Pushes `rows` (support, coefficients, one-byte payload) eagerly, deferred,
@@ -1673,6 +1569,12 @@ fn hybrid_preconditions_panic() {
     common::assert_panics_with("Hybrid::new", || {
         let _ = Hybrid::<Gf8B>::new(2, usize::MAX);
     });
+    common::assert_panics_with("Hybrid::with_initial_inactive", || {
+        _ = Hybrid::<Gf8B>::with_initial_inactive(4, 1, &[2, 2]);
+    });
+    common::assert_panics_with("Hybrid::with_initial_inactive", || {
+        _ = Hybrid::<Gf8B>::with_initial_inactive(4, 1, &[4]);
+    });
     common::assert_panics_with("Hybrid::push_binary_row", || {
         Hybrid::<Gf8B>::new(3, 1).push_binary_row(&[2, 1], &[0]);
     });
@@ -1725,12 +1627,12 @@ fn extend_equations_reports_its_own_error_and_leaves_the_system_unchanged() {
     let mut source = System::new(2, 1);
     source.rows.push((vec![1], vec![E::ONE], vec![9]));
     source.rows.push((vec![2], vec![E::ONE], vec![3]));
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        solver.extend_equations(&source);
-    }))
-    .unwrap_err();
-    let message = panic.downcast_ref::<String>().unwrap();
-    assert!(message.contains("Hybrid::extend_equations"), "{message}");
+    common::assert_panics_with(
+        "Hybrid::extend_equations",
+        std::panic::AssertUnwindSafe(|| {
+            solver.extend_equations(&source);
+        }),
+    );
 
     assert_eq!(
         solver.resolve_into(&mut values, &mut determined).unwrap(),
@@ -1749,29 +1651,29 @@ fn dense_workspace_capacity_panics_before_writing_outputs() {
     let mut solver = Hybrid::<Gf8B>::new(cols, 1);
     let mut values = Matrix::<Gf8B>::from_rows(cols, 1, &vec![7; cols]).unwrap();
     let mut determined = vec![true; cols];
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = solver.resolve_into(&mut values, &mut determined);
-    }))
-    .unwrap_err();
-    let message = panic.downcast_ref::<String>().unwrap();
-    assert!(message.contains("Hybrid::resolve_into"), "{message}");
+    common::assert_panics_with(
+        "Hybrid::resolve_into",
+        std::panic::AssertUnwindSafe(|| {
+            let _ = solver.resolve_into(&mut values, &mut determined);
+        }),
+    );
     assert!(determined.iter().all(|&bit| bit));
     assert!((0..cols).all(|row| values.row(row) == [7]));
 }
 
-// Presentation-dependent dispatch: the compact dense-block path applies to
-// the measured octet presentations only (GF(2^8) over AES `0x11B` and RS
-// `0x11D`); other presentations take the general decomposition. All agree with
-// dense `Ple`.
+// Presentation-dependent dispatch: the compact dense-block path applies to the
+// measured octet presentations only (GF(2^8) over AES `0x11B` and RS `0x11D`);
+// other presentations take the general decomposition. All agree with dense
+// `Ple`.
 
 fn check_dense_band<F: FieldBuffer>(n: usize, band: usize, seed: u64, label: &str) {
     let mut state = seed | 1;
     let x = random_solution::<F>(n, 2, seed ^ 0xB4);
     let mut sys = System::<F>::new(n, 2);
     for _ in 0..(n + 4) {
-        let w = 1 + draw(&mut state, 4);
-        let sup = support(n - band, w, &mut state);
-        sys.push_consistent(sup.clone(), vec![Elem::<F>::ONE; sup.len()], &x);
+        let sup = support(n - band, 1 + draw(&mut state, 4), &mut state);
+        let coeffs = vec![Elem::<F>::ONE; sup.len()];
+        sys.push_consistent(sup, coeffs, &x);
     }
     for _ in 0..band {
         let sup: Vec<u32> = (0..n as u32).collect();
@@ -1793,33 +1695,11 @@ fn check_dense_band<F: FieldBuffer>(n: usize, band: usize, seed: u64, label: &st
     let initial: Vec<u32> = ((n - band)..n).map(|c| c as u32).collect();
     assert_matches_ple_with(&sys, &initial);
     let eager = sys.build_hybrid_with(&initial).solve().unwrap();
-    let mut hybrid = Hybrid::<F>::with_initial_inactive(sys.n, sys.sym_len(), &initial);
-    let defer_from = sys.rows.len() - band;
-    for (index, (sup, coeffs, rhs)) in sys.rows.iter().enumerate() {
-        if index >= defer_from {
-            hybrid.push_deferred_field_row(sup, coeffs, rhs);
-        } else if coeffs.iter().all(|c| c.is_one()) {
-            hybrid.push_binary_row(sup, rhs);
-        } else {
-            hybrid.push_field_row(sup, coeffs, rhs);
-        }
-    }
-    let deferred = hybrid.solve().unwrap();
-    assert_eq!(eager.rank(), deferred.rank(), "{label} rank seed {seed}");
-    for column in 0..n {
-        assert_eq!(
-            eager.is_determined(column),
-            deferred.is_determined(column),
-            "{label} determined {column} seed {seed}"
-        );
-        if eager.is_determined(column) {
-            assert_eq!(
-                eager.value(column),
-                deferred.value(column),
-                "{label} col {column} seed {seed}"
-            );
-        }
-    }
+    let deferred = build_hybrid_deferring(&sys, band, &initial)
+        .solve()
+        .unwrap();
+    assert_agree_on_determined(&eager, &deferred, n);
+    let _ = label;
 }
 
 #[test]

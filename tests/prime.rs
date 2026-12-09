@@ -12,8 +12,7 @@ mod oracles;
 use common::draw;
 use fgf::extension::QuadMersenne31;
 use fgf::prime::{Goldilocks, Mersenne31, PrimeIdentity};
-use fgf::{Elem, FieldElem};
-use fgf::{Field, FieldBuffer};
+use fgf::{Elem, Field, FieldBuffer, FieldElem};
 use gfm::InconsistentError;
 use gfm::dense::{
     ALIGN, Matrix, Ple, SmallMatrix, SolveScratch, mul_add, mul_into, solve_lower_unit_assign,
@@ -36,10 +35,8 @@ trait PrimeField: FieldBuffer {
 
 impl PrimeField for Mersenne31 {
     fn elem(state: &mut u64) -> Elem<Self> {
-        Elem::<Self>::from_raw(draw(
-            state,
-            <<Mersenne31 as Field>::Characteristic as PrimeIdentity>::CHARACTERISTIC as usize,
-        ) as u32)
+        let p = <<Mersenne31 as Field>::Characteristic as PrimeIdentity>::CHARACTERISTIC as usize;
+        Elem::<Self>::from_raw(draw(state, p) as u32)
     }
 }
 
@@ -128,15 +125,11 @@ fn naive_solve<F: FieldBuffer>(a: &Naive<F>, b: &Naive<F>) -> Naive<F> {
             *cell = cell.mul(inv);
         }
         for r in 0..n {
-            if r == col {
-                continue;
-            }
             let f = aug[r][col];
-            if f.is_zero() {
-                continue;
-            }
-            for c in 0..(n + s) {
-                aug[r][c] = aug[r][c].sub(f.mul(aug[col][c]));
+            if r != col && !f.is_zero() {
+                for c in 0..(n + s) {
+                    aug[r][c] = aug[r][c].sub(f.mul(aug[col][c]));
+                }
             }
         }
     }
@@ -193,11 +186,7 @@ fn hybrid_reference<F: PrimeField>(
         .collect();
     let b: Naive<F> = rhs
         .iter()
-        .map(|bytes| {
-            (0..sym_cols)
-                .map(|k| F::decode(&bytes[k * F::BYTES..(k + 1) * F::BYTES]))
-                .collect()
-        })
+        .map(|bytes| bytes.chunks(F::BYTES).map(F::decode).collect())
         .collect();
     let mut out = Matrix::<F>::zeros(n, sym_cols).unwrap();
     match ple.solve_into(
@@ -222,8 +211,11 @@ fn assert_system_satisfied<F: PrimeField>(
     sol: &[Vec<Elem<F>>],
 ) {
     for (i, (support, coeffs)) in rows.iter().enumerate() {
-        let expected = pack_row::<F>(&eval_eq::<F>(support, coeffs, sol));
-        assert_eq!(expected, rhs[i], "equation {i} unsatisfied");
+        assert_eq!(
+            pack_row::<F>(&eval_eq::<F>(support, coeffs, sol)),
+            rhs[i],
+            "equation {i} unsatisfied"
+        );
     }
 }
 
@@ -231,6 +223,19 @@ fn assert_system_satisfied<F: PrimeField>(
 /// explicit because an empty row list carries no column count of its own.
 fn to_matrix<F: FieldBuffer>(a: &Naive<F>, cols: usize) -> Matrix<F> {
     matrix_of::<F>(&pack::<F>(a), cols)
+}
+
+/// Appends one sparse equation evaluated against the solution `x` to the
+/// hybrid system under construction.
+fn push_eq<F: PrimeField>(
+    rows: &mut Vec<(Vec<u32>, Vec<Elem<F>>)>,
+    rhs: &mut Vec<Vec<u8>>,
+    support: Vec<u32>,
+    coeffs: Vec<Elem<F>>,
+    x: &[Vec<Elem<F>>],
+) {
+    rhs.push(pack_row::<F>(&eval_eq::<F>(&support, &coeffs, x)));
+    rows.push((support, coeffs));
 }
 
 /// A sorted random support of the drawn size inside `0..n`.
@@ -280,8 +285,7 @@ fn check_ple<F: PrimeField>() {
     // Column counts whose byte width straddles the alignment boundary.
     let base = ALIGN / F::BYTES;
     for cols in [base - 1, base, base + 1] {
-        dims.push((1, cols));
-        dims.push((3, cols));
+        dims.extend([(1, cols), (3, cols)]);
     }
     for &(rows, cols) in &dims {
         for rank in 0..=rows.min(cols) {
@@ -291,7 +295,6 @@ fn check_ple<F: PrimeField>() {
             let ple = Ple::decompose(to_matrix::<F>(&a, cols));
             assert_eq!(ple.rank(), o.rank, "rank at ({rows}, {cols}, r{rank})");
             assert_eq!(reassemble(&o), a, "oracle certificate");
-
             let mut rref = Matrix::<F>::zeros(rows, cols).unwrap();
             ple.rref_into(&mut rref);
             assert_eq!(
@@ -299,37 +302,23 @@ fn check_ple<F: PrimeField>() {
                 oracle_rref::<F>(&a),
                 "rref at ({rows}, {cols})"
             );
-
             if rows > 0 && cols > rank {
                 let mut kernel = Matrix::<F>::zeros(cols, cols - rank).unwrap();
                 ple.right_kernel_into(&mut kernel);
                 let product = naive_mul::<F>(&a, &naive_of::<F>(&kernel));
                 assert!(
-                    product
-                        .iter()
-                        .all(|row| row.iter().all(|cell| cell.is_zero())),
+                    product.iter().flatten().all(|cell| cell.is_zero()),
                     "A·kernel must vanish at ({rows}, {cols}, r{rank})"
                 );
             }
-
             if rows == cols {
                 assert_eq!(ple.det(), naive_det::<F>(&a), "det at ({rows}, {cols})");
             }
-
             let lu = naive_of::<F>(&ple.into_matrix());
             assert_eq!(lu, o.lu, "factor storage at ({rows}, {cols}, r{rank})");
         }
     }
-
-    // The reversed identity is an odd permutation: its determinant is minus
-    // one, and the decomposition reproduces the signed value.
-    let a: Naive<F> = vec![
-        vec![Elem::<F>::ZERO, Elem::<F>::ONE],
-        vec![Elem::<F>::ONE, Elem::<F>::ZERO],
-    ];
-    let ple = Ple::decompose(to_matrix::<F>(&a, 2));
-    assert_eq!(naive_det::<F>(&a), Elem::<F>::ONE.neg());
-    assert_eq!(ple.det(), Elem::<F>::ONE.neg());
+    reversed_identity_negative_det::<F>();
 }
 
 /// Solves over one prime field: unique solutions against the textbook
@@ -340,9 +329,9 @@ fn check_solve<F: PrimeField>() {
         let a = naive_invertible::<F>(n, 0x5101 ^ n as u64);
         let x = naive_field::<F>(n, s, 0x5E01 ^ n as u64);
         let b = naive_mul::<F>(&a, &x);
-        let ple = Ple::decompose(to_matrix::<F>(&a, n));
         let mut out = Matrix::<F>::zeros(n, s).unwrap();
-        ple.solve_into(&to_matrix::<F>(&b, s), &mut out, &mut SolveScratch::new())
+        Ple::decompose(to_matrix::<F>(&a, n))
+            .solve_into(&to_matrix::<F>(&b, s), &mut out, &mut SolveScratch::new())
             .unwrap();
         assert_eq!(naive_of::<F>(&out), naive_solve::<F>(&a, &b), "n={n}");
         assert_eq!(naive_of::<F>(&out), x, "unique solution at n={n}");
@@ -353,12 +342,11 @@ fn check_solve<F: PrimeField>() {
     let a = naive_rank_of::<F>(5, 7, 3, 0x51D1);
     let x = naive_field::<F>(7, 2, 0x51D2);
     let b = naive_mul::<F>(&a, &x);
-    let ple = Ple::decompose(to_matrix::<F>(&a, 7));
     let mut out = Matrix::<F>::zeros(7, 2).unwrap();
-    ple.solve_into(&to_matrix::<F>(&b, 2), &mut out, &mut SolveScratch::new())
+    Ple::decompose(to_matrix::<F>(&a, 7))
+        .solve_into(&to_matrix::<F>(&b, 2), &mut out, &mut SolveScratch::new())
         .unwrap();
-    let solved = naive_of::<F>(&out);
-    assert_eq!(naive_mul::<F>(&a, &solved), b);
+    assert_eq!(naive_mul::<F>(&a, &naive_of::<F>(&out)), b);
 
     // Zero-row edge: a 0 × 0 system solves trivially.
     let ple = Ple::decompose(Matrix::<F>::zeros(0, 0).unwrap());
@@ -406,9 +394,10 @@ fn check_solve<F: PrimeField>() {
 fn check_inverse<F: PrimeField>() {
     for n in 1..=6 {
         let a = naive_invertible::<F>(n, 0x1A50 + n as u64);
-        let ple = Ple::decompose(to_matrix::<F>(&a, n));
         let mut inv = Matrix::<F>::zeros(n, n).unwrap();
-        ple.inverse_into(&mut inv).unwrap();
+        Ple::decompose(to_matrix::<F>(&a, n))
+            .inverse_into(&mut inv)
+            .unwrap();
         let inv_naive = naive_of::<F>(&inv);
         assert_eq!(
             naive_mul::<F>(&a, &inv_naive),
@@ -425,8 +414,7 @@ fn check_inverse<F: PrimeField>() {
     // Rank deficiency is the Singular error.
     let mut a = naive_invertible::<F>(3, 0x1A00);
     a[2] = vec![Elem::<F>::ZERO; 3];
-    let ple = Ple::decompose(to_matrix::<F>(&a, 3));
-    let err = ple
+    let err = Ple::decompose(to_matrix::<F>(&a, 3))
         .inverse_into(&mut Matrix::<F>::zeros(3, 3).unwrap())
         .unwrap_err();
     assert!(matches!(err, gfm::SingularError { .. }));
@@ -448,13 +436,19 @@ fn check_det<F: PrimeField>() {
     assert!(naive_det::<F>(&a).is_zero());
 
     // Odd permutation: the reversed identity carries determinant minus one.
+    reversed_identity_negative_det::<F>();
+}
+
+/// The reversed identity is an odd permutation: its determinant is minus
+/// one, and the decomposition reproduces the signed value.
+fn reversed_identity_negative_det<F: PrimeField>() {
     let a: Naive<F> = vec![
         vec![Elem::<F>::ZERO, Elem::<F>::ONE],
         vec![Elem::<F>::ONE, Elem::<F>::ZERO],
     ];
     let ple = Ple::decompose(to_matrix::<F>(&a, 2));
-    assert_eq!(ple.det(), Elem::<F>::ONE.neg());
     assert_eq!(naive_det::<F>(&a), Elem::<F>::ONE.neg());
+    assert_eq!(ple.det(), Elem::<F>::ONE.neg());
 }
 
 // ── Row kernels ──────────────────────────────────────────────────────────────
@@ -481,7 +475,6 @@ fn check_gemm<F: PrimeField>() {
         } else {
             naive_mul::<F>(&a, &b)
         };
-
         let mut out = Matrix::<F>::zeros(m, n).unwrap();
         mul_into(&mut out, &to_matrix::<F>(&a, k), &to_matrix::<F>(&b, n));
         assert_eq!(
@@ -560,6 +553,35 @@ fn check_small<F: PrimeField>() {
 
 // ── Hybrid sparse/dense solver ───────────────────────────────────────────────
 
+/// Solves a consistent hybrid system and checks the verdict against the
+/// dense reference: rank, determinedness, the determined values, and that
+/// the solution satisfies every original equation. Returns the rank and the
+/// naive solution.
+fn solve_consistent<F: PrimeField>(
+    hybrid: &mut Hybrid<F>,
+    rows: &[(Vec<u32>, Vec<Elem<F>>)],
+    rhs: &[Vec<u8>],
+    n: usize,
+    sym_cols: usize,
+) -> (usize, Naive<F>) {
+    let mut values = Matrix::<F>::zeros(n, sym_cols).unwrap();
+    let mut determined = vec![false; n];
+    let rank = hybrid.solve_into(&mut values, &mut determined).unwrap();
+    let (rank_ref, consistent, sol_ref, determined_ref) =
+        hybrid_reference::<F>(rows, rhs, n, sym_cols);
+    assert!(consistent, "the case must be consistent");
+    assert_eq!(rank, rank_ref, "rank against the dense reference");
+    for (col, &expected) in determined_ref.iter().enumerate() {
+        assert_eq!(determined[col], expected, "determinedness at col {col}");
+        if expected {
+            assert_eq!(values.row(col), sol_ref.as_ref().unwrap().row(col));
+        }
+    }
+    let sol = naive_of::<F>(&values);
+    assert_system_satisfied::<F>(rows, rhs, &sol);
+    (rank, sol)
+}
+
 /// One mixed hybrid system over a known solution: binary rows (a duplicated
 /// support included), field rows, and deferred rows.
 fn hybrid_consistent_case<F: PrimeField>(n: usize, sym_cols: usize, initial: &[u32]) {
@@ -568,7 +590,6 @@ fn hybrid_consistent_case<F: PrimeField>(n: usize, sym_cols: usize, initial: &[u
     let x: Vec<Vec<Elem<F>>> = (0..n)
         .map(|_| (0..sym_cols).map(|_| F::elem(&mut state)).collect())
         .collect();
-
     let mut rows: Vec<(Vec<u32>, Vec<Elem<F>>)> = Vec::new();
     let mut rhs: Vec<Vec<u8>> = Vec::new();
 
@@ -582,15 +603,13 @@ fn hybrid_consistent_case<F: PrimeField>(n: usize, sym_cols: usize, initial: &[u
         (1..6).map(|c| (c * 2) as u32).collect(),
     ] {
         let coeffs = vec![Elem::<F>::ONE; support.len()];
-        rhs.push(pack_row::<F>(&eval_eq::<F>(&support, &coeffs, &x)));
-        rows.push((support, coeffs));
+        push_eq::<F>(&mut rows, &mut rhs, support, coeffs, &x);
     }
     // Field rows with canonical noise coefficients.
     for _ in 0..6 {
         let support = random_support(n, &mut state);
         let coeffs = random_coeffs::<F>(support.len(), &mut state);
-        rhs.push(pack_row::<F>(&eval_eq::<F>(&support, &coeffs, &x)));
-        rows.push((support, coeffs));
+        push_eq::<F>(&mut rows, &mut rhs, support, coeffs, &x);
     }
 
     let mut hybrid = Hybrid::<F>::with_initial_inactive(n, sym_len, initial);
@@ -606,24 +625,7 @@ fn hybrid_consistent_case<F: PrimeField>(n: usize, sym_cols: usize, initial: &[u
             hybrid.push_field_row(support, coeffs, &rhs[i]);
         }
     }
-    let mut values = Matrix::<F>::zeros(n, sym_cols).unwrap();
-    let mut determined = vec![false; n];
-    let rank = hybrid.solve_into(&mut values, &mut determined).unwrap();
-
-    // Rank, consistency, determinedness, and determined values match the
-    // dense reference; the answer satisfies every original equation.
-    let (rank_ref, consistent, sol_ref, determined_ref) =
-        hybrid_reference::<F>(&rows, &rhs, n, sym_cols);
-    assert!(consistent, "the case must be consistent");
-    assert_eq!(rank, rank_ref, "rank against the dense reference");
-    for (col, &expected) in determined_ref.iter().enumerate() {
-        assert_eq!(determined[col], expected, "determinedness at col {col}");
-        if expected {
-            assert_eq!(values.row(col), sol_ref.as_ref().unwrap().row(col));
-        }
-    }
-    let sol = naive_of::<F>(&values);
-    assert_system_satisfied::<F>(&rows, &rhs, &sol);
+    solve_consistent::<F>(&mut hybrid, &rows, &rhs, n, sym_cols);
 }
 
 /// Rank-deficient and inconsistent hybrid verdicts over one prime field.
@@ -646,17 +648,12 @@ fn hybrid_deficient_and_inconsistent_case<F: PrimeField>() {
             .map(|c| c as u32)
             .collect();
         let support = if support.is_empty() { vec![0] } else { support };
-        let coeffs: Vec<Elem<F>> = if i % 2 == 0 {
+        let coeffs = if i % 2 == 0 {
             vec![Elem::<F>::ONE; support.len()]
         } else {
-            support
-                .iter()
-                .map(|_| F::elem(&mut state))
-                .map(|c| if c.is_zero() { Elem::<F>::ONE } else { c })
-                .collect()
+            random_coeffs::<F>(support.len(), &mut state)
         };
-        rhs.push(pack_row::<F>(&eval_eq::<F>(&support, &coeffs, &x)));
-        rows.push((support, coeffs));
+        push_eq::<F>(&mut rows, &mut rhs, support, coeffs, &x);
     }
     let mut hybrid = Hybrid::<F>::new(n, sym_len);
     for (i, (support, coeffs)) in rows.iter().enumerate() {
@@ -666,24 +663,8 @@ fn hybrid_deficient_and_inconsistent_case<F: PrimeField>() {
             hybrid.push_field_row(support, coeffs, &rhs[i]);
         }
     }
-    let mut values = Matrix::<F>::zeros(n, sym_cols).unwrap();
-    let mut determined = vec![false; n];
-    let rank = hybrid.solve_into(&mut values, &mut determined).unwrap();
-    let (rank_ref, consistent, sol_ref, determined_ref) =
-        hybrid_reference::<F>(&rows, &rhs, n, sym_cols);
-    assert!(
-        consistent && rank_ref < n,
-        "the case must be rank-deficient"
-    );
-    assert_eq!(rank, rank_ref, "rank against the dense reference");
-    for (col, &expected) in determined_ref.iter().enumerate() {
-        assert_eq!(determined[col], expected, "determinedness at col {col}");
-        if expected {
-            assert_eq!(values.row(col), sol_ref.as_ref().unwrap().row(col));
-        }
-    }
-    let sol = naive_of::<F>(&values);
-    assert_system_satisfied::<F>(&rows, &rhs, &sol);
+    let (rank, sol) = solve_consistent::<F>(&mut hybrid, &rows, &rhs, n, sym_cols);
+    assert!(rank < n, "the case must be rank-deficient");
 
     // An extra contradictory equation makes the system inconsistent.
     let (support, coeffs) = rows[0].clone();
@@ -695,15 +676,17 @@ fn hybrid_deficient_and_inconsistent_case<F: PrimeField>() {
         hybrid.push_field_row(support, coeffs, &rhs[i]);
     }
     hybrid.push_field_row(&support, &coeffs, &bumped);
-    let err = hybrid.solve_into(&mut values, &mut determined).unwrap_err();
+    let mut wrong_out = Matrix::<F>::zeros(n, sym_cols).unwrap();
+    let mut wrong_det = vec![false; n];
+    let err = hybrid
+        .solve_into(&mut wrong_out, &mut wrong_det)
+        .unwrap_err();
     assert!(matches!(err, InconsistentError { .. }));
-    let (_, consistent_ref, _, _) = {
-        let mut all_rows = rows.clone();
-        all_rows.push((support, coeffs));
-        let mut all_rhs = rhs.clone();
-        all_rhs.push(bumped);
-        hybrid_reference::<F>(&all_rows, &all_rhs, n, sym_cols)
-    };
+    let mut all_rows = rows.clone();
+    all_rows.push((support, coeffs));
+    let mut all_rhs = rhs.clone();
+    all_rhs.push(bumped);
+    let (_, consistent_ref, _, _) = hybrid_reference::<F>(&all_rows, &all_rhs, n, sym_cols);
     assert!(!consistent_ref, "the reference must agree on inconsistency");
 }
 
@@ -719,25 +702,45 @@ fn check_hybrid<F: PrimeField>() {
 
 // ── Streaming echelon ────────────────────────────────────────────────────────
 
+/// Builds a nonsingular system of size `n`, absorbs it row by row into a
+/// fresh echelon in `mode`, and returns the echelon with the system's true
+/// solution. Every row must be innovative, the rank must grow by one per
+/// row, and the echelon must complete.
+fn absorb_system<F: PrimeField>(
+    n: usize,
+    sym_cols: usize,
+    mode: EchelonMode,
+    seed_c: u64,
+    seed_x: u64,
+) -> (Echelon<F>, Naive<F>) {
+    let c = naive_invertible::<F>(n, seed_c);
+    let x = naive_field::<F>(n, sym_cols, seed_x);
+    let rhs = naive_mul::<F>(&c, &x);
+    let mut ech = Echelon::<F>::new(n, sym_cols, mode).unwrap();
+    for i in 0..n {
+        let verdict = ech.absorb(&pack_row::<F>(&c[i]), &pack_row::<F>(&rhs[i]));
+        assert!(
+            matches!(verdict, Innovation::Innovative { .. }),
+            "row {i} of n={n} must be innovative"
+        );
+        assert_eq!(ech.rank(), i + 1);
+    }
+    assert!(ech.is_complete());
+    (ech, x)
+}
+
 /// Absorbs a nonsingular system into a propagating echelon and checks the
 /// recovered payloads, then probes the dependent and inconsistent verdicts,
 /// the forward mode, the wide-coefficient path, and the unit shortcut.
 fn check_echelon<F: PrimeField>() {
     for n in [1usize, 2, 3, 6, 12] {
-        let sym_cols = 2;
-        let c = naive_invertible::<F>(n, 0xEC10 ^ n as u64);
-        let x = naive_field::<F>(n, sym_cols, 0xEC20 ^ n as u64);
-        let rhs = naive_mul::<F>(&c, &x);
-        let mut ech = Echelon::<F>::new(n, sym_cols, EchelonMode::PropagateUnits).unwrap();
-        for i in 0..n {
-            let verdict = ech.absorb(&pack_row::<F>(&c[i]), &pack_row::<F>(&rhs[i]));
-            assert!(
-                matches!(verdict, Innovation::Innovative { .. }),
-                "row {i} of n={n} must be innovative"
-            );
-            assert_eq!(ech.rank(), i + 1);
-        }
-        assert!(ech.is_complete());
+        let (ech, x) = absorb_system::<F>(
+            n,
+            2,
+            EchelonMode::PropagateUnits,
+            0xEC10 ^ n as u64,
+            0xEC20 ^ n as u64,
+        );
         for (col, xv) in x.iter().enumerate() {
             assert_eq!(
                 ech.recovered_value(col).unwrap(),
@@ -770,19 +773,7 @@ fn check_echelon<F: PrimeField>() {
 
     // Forward mode: rank fills without recovery, and every retained row
     // still evaluates to its payload against the true solution.
-    let n = 5;
-    let sym_cols = 2;
-    let c = naive_invertible::<F>(n, 0xECB0);
-    let x = naive_field::<F>(n, sym_cols, 0xECB1);
-    let rhs = naive_mul::<F>(&c, &x);
-    let mut ech = Echelon::<F>::new(n, sym_cols, EchelonMode::Forward).unwrap();
-    for i in 0..n {
-        assert!(matches!(
-            ech.absorb(&pack_row::<F>(&c[i]), &pack_row::<F>(&rhs[i])),
-            Innovation::Innovative { .. }
-        ));
-    }
-    assert!(ech.is_complete());
+    let (ech, x) = absorb_system::<F>(5, 2, EchelonMode::Forward, 0xECB0, 0xECB1);
     for row in ech.retained_rows() {
         let (head, tail) = row.coefficient_slices();
         let coeffs: Vec<Elem<F>> = head
@@ -790,7 +781,7 @@ fn check_echelon<F: PrimeField>() {
             .chain(tail.chunks(F::BYTES))
             .map(F::decode)
             .collect();
-        let mut acc = vec![Elem::<F>::ZERO; sym_cols];
+        let mut acc = vec![Elem::<F>::ZERO; 2];
         for (t, &c) in coeffs.iter().enumerate() {
             for (k, slot) in acc.iter_mut().enumerate() {
                 *slot = slot.add(c.mul(x[row.pivot() + t][k]));
@@ -806,15 +797,7 @@ fn check_echelon<F: PrimeField>() {
 
     // Wide coefficient rows exercise the per-pivot right-hand-side path past
     // the stack gather window.
-    let n = 70;
-    let c = naive_invertible::<F>(n, 0xECC0);
-    let x = naive_field::<F>(n, 1, 0xECC1);
-    let rhs = naive_mul::<F>(&c, &x);
-    let mut ech = Echelon::<F>::new(n, 1, EchelonMode::PropagateUnits).unwrap();
-    for i in 0..n {
-        ech.absorb(&pack_row::<F>(&c[i]), &pack_row::<F>(&rhs[i]));
-    }
-    assert!(ech.is_complete());
+    let (ech, x) = absorb_system::<F>(70, 1, EchelonMode::PropagateUnits, 0xECC0, 0xECC1);
     for (col, xv) in x.iter().enumerate() {
         assert_eq!(ech.recovered_value(col).unwrap(), pack_row::<F>(xv));
     }

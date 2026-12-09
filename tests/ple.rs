@@ -60,6 +60,22 @@ fn check_case_all_fields(rows: usize, cols: usize, rank: usize, seed: u64) {
     check_case::<FanPaar64>(rows, cols, rank, seed);
 }
 
+/// The shape × sampled-rank sweep for one field, from a per-field seed base.
+fn sweep_shapes<F: FieldBuffer>(base: u64) {
+    for rows in 1..=64usize {
+        for cols in 1..=64usize {
+            for &rank in &rank_samples(rows, cols) {
+                check_case::<F>(
+                    rows,
+                    cols,
+                    rank,
+                    base + ((rows << 8 | cols | rank << 16) as u64),
+                );
+            }
+        }
+    }
+}
+
 /// A rank-`rank` matrix with `dead` zero columns prepended: column pivoting
 /// is mandatory, never incidental.
 fn with_dead_leading<F: FieldBuffer>(
@@ -140,35 +156,12 @@ fn scalar_oracle_deep_check() {
 
 #[test]
 fn certificate_sweep() {
-    // Every shape 1..=64 x 1..=64 at sampled ranks.
-    for rows in 1..=64usize {
-        for cols in 1..=64usize {
-            for &rank in &rank_samples(rows, cols) {
-                check_case::<Gf8B>(
-                    rows,
-                    cols,
-                    rank,
-                    0xC000 + ((rows << 8 | cols | rank << 16) as u64),
-                );
-            }
-        }
-    }
+    sweep_shapes::<Gf8B>(0xC000);
 }
 
 #[test]
 fn certificate_sweep_gf16() {
-    for rows in 1..=64usize {
-        for cols in 1..=64usize {
-            for &rank in &rank_samples(rows, cols) {
-                check_case::<Gf16>(
-                    rows,
-                    cols,
-                    rank,
-                    0xD000 + ((rows << 8 | cols | rank << 16) as u64),
-                );
-            }
-        }
-    }
+    sweep_shapes::<Gf16>(0xD000);
 }
 
 #[test]
@@ -180,8 +173,7 @@ fn certificate_wide_and_fanpaar_grid() {
         .collect();
     for &rows in &points {
         for &cols in &points {
-            let samples = rank_samples(rows, cols);
-            for &rank in samples.iter().take(3) {
+            for &rank in rank_samples(rows, cols).iter().take(3) {
                 let seed = (rows << 8 | cols | rank << 16) as u64;
                 check_case::<Gf32>(rows, cols, rank, 0xE000 + seed);
                 check_case::<Gf64>(rows, cols, rank, 0xE100 + seed);
@@ -214,16 +206,15 @@ fn certificate_rectangular() {
 
 #[test]
 fn narrow_trailing_window_reports_last_column_rank() {
-    // Only the last column is nonzero: with panel width 3 the
-    // trailing window is one column wide, and the pivot search
-    // still finds it.
+    // Only the last column is nonzero: with panel width 3 the trailing
+    // window is one column wide, and the pivot search still finds it.
     let (rows, cols) = (9usize, 7usize);
     let mut data = vec![0u8; rows * cols];
     for r in 0..rows {
         data[r * cols + (cols - 1)] = 1 + r as u8;
     }
-    let matrix = Matrix::<Gf8B>::from_rows(rows, cols, &data).unwrap();
-    let ple = Ple::decompose_with_panel_width(matrix, 3);
+    let ple =
+        Ple::decompose_with_panel_width(Matrix::<Gf8B>::from_rows(rows, cols, &data).unwrap(), 3);
     assert_eq!(ple.rank(), 1);
     assert_eq!(ple.col_rank_profile(), &[cols - 1]);
     assert_eq!(ple.pivot_rows(), &[0]);
@@ -231,9 +222,9 @@ fn narrow_trailing_window_reports_last_column_rank() {
 
 #[test]
 fn pivot_row_coupling_below_the_diagonal_still_solves() {
-    // A matrix whose pivot rows carry nonzero subdiagonal couplings:
-    // the triangular solve over the pivot block (U12) must clear
-    // them, and the trailing update still reassembles the input.
+    // A matrix whose pivot rows carry nonzero subdiagonal couplings: the
+    // triangular solve over the pivot block (U12) must clear them, and the
+    // trailing update still reassembles the input.
     let n = 6;
     let mut m = Matrix::<Gf8B>::zeros(n, n + 2).unwrap();
     let mut state = 0xE501u64;
@@ -245,9 +236,8 @@ fn pivot_row_coupling_below_the_diagonal_still_solves() {
     };
     for i in 0..n {
         m.set(i, i, Gf8B::decode(&[0x01 + (i as u8)]));
+        // Nonzero coupling below the diagonal within the pivot block.
         for j in 0..i {
-            // Nonzero coupling below the diagonal within the pivot
-            // block.
             m.set(i, j, Gf8B::decode(&[next().max(1)]));
         }
         for j in n..n + 2 {
@@ -263,7 +253,9 @@ fn pivot_row_coupling_below_the_diagonal_still_solves() {
     ple.p().apply(&mut p);
     let mut q: Vec<usize> = (0..cols).collect();
     ple.q().apply(&mut q);
-    // Solve a full-rank system and check the residual vanishes.
+    // Solve a full-rank system; verifying A·x = b through the stored factors
+    // is covered by the reassembly tests, so the rank plus a successful solve
+    // is the claim here.
     let mut b = Matrix::<Gf8B>::zeros(rows, 1).unwrap();
     for r in 0..rows {
         b.row_mut(r).copy_from_slice(&[0x5A]);
@@ -271,41 +263,35 @@ fn pivot_row_coupling_below_the_diagonal_still_solves() {
     let mut out = Matrix::<Gf8B>::zeros(cols, 1).unwrap();
     ple.solve_into(&b, &mut out, &mut SolveScratch::new())
         .unwrap();
-    // Verify A·x = b directly through the stored factors is covered
-    // by the existing reassembly tests; here the solve succeeding at
-    // full rank plus the rank assertion is the claim.
     let _ = (p, q);
 }
 
 #[test]
 fn empty_window_reports_no_pivot() {
-    // An all-zero matrix through a narrow panel: every window is
-    // empty, the pivot search reports no pivot, and both profiles
-    // are empty. A zero-column window exercises the same early
-    // return through the smallest possible panel width.
+    // An all-zero matrix through a narrow panel: every window is empty, the
+    // pivot search reports no pivot, and both profiles are empty. A
+    // zero-column window exercises the same early return at width 1.
     let (rows, cols) = (6usize, 8usize);
-    let zero = Matrix::<Gf8B>::zeros(rows, cols).unwrap();
-    let ple = Ple::decompose_with_panel_width(zero, 4);
+    let ple = Ple::decompose_with_panel_width(Matrix::<Gf8B>::zeros(rows, cols).unwrap(), 4);
     assert_eq!(ple.rank(), 0);
     assert!(ple.pivot_rows().is_empty());
     assert!(ple.col_rank_profile().is_empty());
-    let zero = Matrix::<Gf8B>::zeros(rows, cols).unwrap();
-    let ple = Ple::decompose_with_panel_width(zero, 1);
+    let ple = Ple::decompose_with_panel_width(Matrix::<Gf8B>::zeros(rows, cols).unwrap(), 1);
     assert_eq!(ple.rank(), 0);
 }
 
 #[test]
 fn exhausted_window_skips_past_dead_columns() {
-    // Nonzero content only in column 0 with panel width 1: the first
-    // window pivots there, and every later window is dead — the
-    // search skips each of them and still names the right profile.
+    // Nonzero content only in column 0 with panel width 1: the first window
+    // pivots there, and every later window is dead — the search skips each
+    // of them and still names the right profile.
     let (rows, cols) = (5usize, 6usize);
     let mut data = vec![0u8; rows * cols];
     for r in 0..rows {
         data[r * cols] = 1 + r as u8;
     }
-    let matrix = Matrix::<Gf8B>::from_rows(rows, cols, &data).unwrap();
-    let ple = Ple::decompose_with_panel_width(matrix, 1);
+    let ple =
+        Ple::decompose_with_panel_width(Matrix::<Gf8B>::from_rows(rows, cols, &data).unwrap(), 1);
     assert_eq!(ple.rank(), 1);
     assert_eq!(ple.col_rank_profile(), &[0]);
 }
@@ -380,8 +366,11 @@ fn det_matches_cofactor() {
         for rank in 0..=n {
             let a = naive_with_rank::<Gf16>(n, n, rank, 0xDE00 + ((n << 4 | rank) as u64));
             let ple = Ple::decompose(crate_matrix::<Gf16>(&a));
-            let expected = naive_det::<Gf16>(&a);
-            assert_eq!(ple.det(), expected, "det at n={n}, rank {rank}");
+            assert_eq!(
+                ple.det(),
+                naive_det::<Gf16>(&a),
+                "det at n={n}, rank {rank}"
+            );
             assert_eq!(ple.det().is_zero(), rank < n, "det zero iff rank < n");
         }
     }
@@ -410,8 +399,11 @@ fn kernel_basis_is_a_kernel() {
             "rank + kernel_dim == cols"
         );
         // The basis itself has full column rank.
-        let kple = Ple::decompose(kernel);
-        assert_eq!(kple.rank(), cols - rank, "kernel basis full rank");
+        assert_eq!(
+            Ple::decompose(kernel).rank(),
+            cols - rank,
+            "kernel basis full rank"
+        );
     }
 }
 
@@ -433,8 +425,11 @@ fn inverse_round_trips() {
                 continue;
             }
             result.unwrap();
-            let product = naive_mul::<Gf16>(&a, &naive_of::<Gf16>(&inv));
-            assert_eq!(product, naive_identity::<Gf16>(n), "A·A⁻¹ == I at n={n}");
+            assert_eq!(
+                naive_mul::<Gf16>(&a, &naive_of::<Gf16>(&inv)),
+                naive_identity::<Gf16>(n),
+                "A·A⁻¹ == I at n={n}"
+            );
         }
     }
 }
@@ -480,8 +475,10 @@ fn diagonal_inverse_is_the_elementwise_inverse() {
             }
         }
         // And the product is the identity by naive multiplication.
-        let product = naive_mul::<F>(&naive_of::<F>(&a), &naive_of::<F>(&inv));
-        assert_eq!(product, naive_identity::<F>(n));
+        assert_eq!(
+            naive_mul::<F>(&naive_of::<F>(&a), &naive_of::<F>(&inv)),
+            naive_identity::<F>(n)
+        );
     }
     for n in [1, 2, 5, 9] {
         check::<Gf16>(n, 0xD1A6 + n as u64);
@@ -503,8 +500,9 @@ fn diagonal_inverse_is_the_elementwise_inverse() {
 
 #[test]
 fn inverse_leaves_output_untouched_on_error() {
-    let a = naive_with_rank::<Gf8B>(6, 6, 3, 0x5151);
-    let ple = Ple::decompose(crate_matrix::<Gf8B>(&a));
+    let ple = Ple::decompose(crate_matrix::<Gf8B>(&naive_with_rank::<Gf8B>(
+        6, 6, 3, 0x5151,
+    )));
     let mut out = crate_matrix::<Gf8B>(&naive_noise::<Gf8B>(6, 6, 0x5EA7));
     let before = out.clone();
     assert!(ple.inverse_into(&mut out).is_err());
@@ -555,14 +553,17 @@ fn solve_consistent_systems() {
         ple.solve_into(&crate_matrix::<Gf8B>(&b), &mut x, &mut SolveScratch::new())
             .unwrap();
         // Any solution is acceptable: check A·x == b.
-        let product = naive_mul::<Gf8B>(&a, &naive_of::<Gf8B>(&x));
-        assert_eq!(product, b, "A·x == b at case {case} (n={n}, rank {rank})");
+        assert_eq!(
+            naive_mul::<Gf8B>(&a, &naive_of::<Gf8B>(&x)),
+            b,
+            "A·x == b at case {case} (n={n}, rank {rank})"
+        );
     }
 }
+
 #[test]
 fn solve_undoes_multiple_column_swaps_in_reverse() {
-    let zero = Elem::<Gf8B>::ZERO;
-    let one = Elem::<Gf8B>::ONE;
+    let (zero, one) = (Elem::<Gf8B>::ZERO, Elem::<Gf8B>::ONE);
     let a = vec![
         vec![zero, one, zero, one],
         vec![zero, zero, one, one],
@@ -657,8 +658,10 @@ fn dense_rref_skips_dead_leading_columns() {
 
 #[test]
 fn gemm_matches_naive() {
-    let a = naive_noise::<Gf16>(9, 7, 0x6E11);
-    let b = naive_noise::<Gf16>(7, 5, 0x6E12);
+    let (a, b) = (
+        naive_noise::<Gf16>(9, 7, 0x6E11),
+        naive_noise::<Gf16>(7, 5, 0x6E12),
+    );
     let mut out = Matrix::<Gf16>::zeros(9, 5).unwrap();
     gfm::dense::mul_into(
         &mut out,
@@ -761,10 +764,8 @@ fn multiply_skips_zero_coefficients() {
     let b = Matrix::<Gf8B>::from_rows(4, 2, &noise(4 * 2, 0x7103)).unwrap();
     let mut out = Matrix::<Gf8B>::zeros(3, 2).unwrap();
     mul_into(&mut out, &a, &b);
-    let b_elems = naive_of(&b);
-    let two = Gf8B::decode(&[0x02]);
-    let three = Gf8B::decode(&[0x03]);
-    let got = naive_of(&out);
+    let (b_elems, got) = (naive_of(&b), naive_of(&out));
+    let (two, three) = (Gf8B::decode(&[0x02]), Gf8B::decode(&[0x03]));
     for s in 0..2 {
         assert_eq!(got[0][s], b_elems[1][s].mul(two), "symbol {s}");
         assert!(got[1][s].is_zero(), "zero row stays zero");
@@ -885,37 +886,33 @@ fn into_matrix_reclaims_usable_storage() {
                 .copy_from_slice(&congestion[r * cols..(r + 1) * cols]);
         }
         let fresh = Matrix::<Gf8B>::from_rows(rows, cols, &congestion).unwrap();
-        let rank_reclaimed = Ple::decompose(reclaimed).rank();
-        let rank_fresh = Ple::decompose(fresh).rank();
-        assert_eq!(rank_reclaimed, rank_fresh, "rank at ({rows}, {cols})");
+        assert_eq!(
+            Ple::decompose(reclaimed).rank(),
+            Ple::decompose(fresh).rank(),
+            "rank at ({rows}, {cols})"
+        );
     }
 }
 
 #[test]
 fn redecompose_matches_a_fresh_decomposition() {
-    let mut reused = Ple::decompose(Matrix::<Gf8B>::identity(3).unwrap());
-    reused.redecompose(|matrix| {
-        for (row, col, value) in [
-            (0, 0, 1),
-            (0, 1, 2),
-            (0, 2, 3),
-            (1, 1, 1),
-            (1, 2, 4),
-            (2, 2, 1),
-        ] {
-            matrix.set(row, col, Gf8B::decode(&[value]));
-        }
-    });
-
-    let mut input = Matrix::<Gf8B>::zeros(3, 3).unwrap();
-    for (row, col, value) in [
+    let cells = [
         (0, 0, 1),
         (0, 1, 2),
         (0, 2, 3),
         (1, 1, 1),
         (1, 2, 4),
         (2, 2, 1),
-    ] {
+    ];
+    let mut reused = Ple::decompose(Matrix::<Gf8B>::identity(3).unwrap());
+    reused.redecompose(|matrix| {
+        for &(row, col, value) in &cells {
+            matrix.set(row, col, Gf8B::decode(&[value]));
+        }
+    });
+
+    let mut input = Matrix::<Gf8B>::zeros(3, 3).unwrap();
+    for &(row, col, value) in &cells {
         input.set(row, col, Gf8B::decode(&[value]));
     }
     let fresh = Ple::decompose(input);
@@ -972,8 +969,7 @@ fn pivot_rows_and_column_profile_match_independent_oracles() {
 
     // Rows 0 and 1 are equal, so {0, 2} is the lexicographic row profile;
     // `pivot_rows` only promises an independent set of the right size.
-    let one = Elem::<Gf8B>::ONE;
-    let zero = Elem::<Gf8B>::ZERO;
+    let (one, zero) = (Elem::<Gf8B>::ONE, Elem::<Gf8B>::ZERO);
     let a: Naive<Gf8B> = vec![vec![zero, one], vec![zero, one], vec![one, zero]];
     let ple = Ple::decompose(crate_matrix(&a));
     assert_eq!(ple.col_rank_profile(), &[0, 1]);
