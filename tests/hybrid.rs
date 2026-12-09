@@ -1658,65 +1658,60 @@ fn zero_coefficients_never_pivot() {
     }
 }
 
-#[cfg(target_pointer_width = "64")]
 #[test]
-#[should_panic(expected = "Hybrid::push_binary_row")]
-fn hybrid_accepts_the_maximum_column_count_but_not_that_index() {
-    let mut solver = Hybrid::<Gf8B>::new(u32::MAX as usize, 0);
-    solver.push_binary_row(&[u32::MAX], &[]);
-}
-
-#[cfg(target_pointer_width = "64")]
-#[test]
-#[should_panic(expected = "Hybrid::new")]
-fn hybrid_rejects_more_than_u32_columns() {
-    let _ = Hybrid::<Gf8B>::new(u32::MAX as usize + 1, 0);
-}
-
-#[test]
-#[should_panic(expected = "Hybrid::new")]
-fn hybrid_rejects_unrepresentable_output_geometry() {
-    let _ = Hybrid::<Gf8B>::new(2, usize::MAX);
-}
-
-#[test]
-#[should_panic(expected = "Hybrid::push_binary_row")]
-fn push_binary_row_rejects_unsorted_support() {
-    let mut solver = Hybrid::<Gf8B>::new(3, 1);
-    solver.push_binary_row(&[2, 1], &[0]);
-}
-
-#[test]
-#[should_panic(expected = "Hybrid::push_field_row")]
-fn push_field_row_rejects_mismatched_coefficient_count() {
-    let mut solver = Hybrid::<Gf8B>::new(3, 1);
-    solver.push_field_row(&[0, 1], &[E::ONE], &[0]);
-}
-
-#[test]
-#[should_panic(expected = "Hybrid::push_deferred_field_row")]
-fn push_deferred_field_row_rejects_a_bad_payload() {
-    let mut solver = Hybrid::<Gf8B>::new(3, 1);
-    solver.push_deferred_field_row(&[0], &[E::ONE], &[]);
-}
-
-#[test]
-#[should_panic(expected = "Hybrid::replace_rhs")]
-fn replace_rhs_rejects_a_missing_equation() {
-    let mut solver = Hybrid::<Gf8B>::new(3, 1);
-    solver.replace_rhs(0, &[0]);
-}
-
-#[test]
-#[should_panic(expected = "Hybrid::solve_into")]
-fn solve_into_rejects_a_wrong_output_shape() {
-    let mut solver = Hybrid::<Gf8B>::new(3, 1);
-    for column in 0..3u32 {
-        solver.push_binary_row(&[column], &[1]);
+fn hybrid_preconditions_panic() {
+    #[cfg(target_pointer_width = "64")]
+    {
+        common::assert_panics_with("Hybrid::push_binary_row", || {
+            let mut solver = Hybrid::<Gf8B>::new(u32::MAX as usize, 0);
+            solver.push_binary_row(&[u32::MAX], &[]);
+        });
+        common::assert_panics_with("Hybrid::new", || {
+            let _ = Hybrid::<Gf8B>::new(u32::MAX as usize + 1, 0);
+        });
     }
-    let mut values = Matrix::<Gf8B>::zeros(2, 1).unwrap();
-    let mut determined = vec![false; 3];
-    let _ = solver.solve_into(&mut values, &mut determined);
+    common::assert_panics_with("Hybrid::new", || {
+        let _ = Hybrid::<Gf8B>::new(2, usize::MAX);
+    });
+    common::assert_panics_with("Hybrid::push_binary_row", || {
+        Hybrid::<Gf8B>::new(3, 1).push_binary_row(&[2, 1], &[0]);
+    });
+    common::assert_panics_with("Hybrid::push_field_row", || {
+        Hybrid::<Gf8B>::new(3, 1).push_field_row(&[0, 1], &[E::ONE], &[0]);
+    });
+    common::assert_panics_with("Hybrid::push_deferred_field_row", || {
+        Hybrid::<Gf8B>::new(3, 1).push_deferred_field_row(&[0], &[E::ONE], &[]);
+    });
+    common::assert_panics_with("Hybrid::replace_rhs", || {
+        Hybrid::<Gf8B>::new(3, 1).replace_rhs(0, &[0]);
+    });
+    common::assert_panics_with("Hybrid::solve_into", || {
+        let mut solver = Hybrid::<Gf8B>::new(3, 1);
+        for column in 0..3u32 {
+            solver.push_binary_row(&[column], &[1]);
+        }
+        let mut values = Matrix::<Gf8B>::zeros(2, 1).unwrap();
+        let _ = solver.solve_into(&mut values, &mut [false; 3]);
+    });
+    common::assert_panics_with("Hybrid::resolve_into", || {
+        let mut solver = Hybrid::<Gf8B>::new(3, 1);
+        let mut values = Matrix::<Gf8B>::zeros(3, 1).unwrap();
+        let _ = solver.resolve_into(&mut values, &mut [false; 2]);
+    });
+    common::assert_panics_with("Solution::value", || {
+        let mut solver = Hybrid::<Gf8B>::new(2, 1);
+        for column in 0..2u32 {
+            solver.push_binary_row(&[column], &[1]);
+        }
+        let _ = solver.solve().unwrap().value(2);
+    });
+    common::assert_panics_with("Solution::is_determined", || {
+        let mut solver = Hybrid::<Gf8B>::new(2, 1);
+        for column in 0..2u32 {
+            solver.push_binary_row(&[column], &[1]);
+        }
+        let _ = solver.solve().unwrap().is_determined(2);
+    });
 }
 
 #[test]
@@ -1764,55 +1759,12 @@ fn dense_workspace_capacity_panics_before_writing_outputs() {
     assert!((0..cols).all(|row| values.row(row) == [7]));
 }
 
-#[test]
-#[should_panic(expected = "Hybrid::resolve_into")]
-fn resolve_into_rejects_a_wrong_determinedness_length() {
-    let mut solver = Hybrid::<Gf8B>::new(3, 1);
-    let mut values = Matrix::<Gf8B>::zeros(3, 1).unwrap();
-    let mut determined = vec![false; 2];
-    let _ = solver.resolve_into(&mut values, &mut determined);
-}
-
-#[test]
-#[should_panic(expected = "Solution::value")]
-fn solution_value_rejects_an_out_of_range_column() {
-    let mut solver = Hybrid::<Gf8B>::new(2, 1);
-    for column in 0..2u32 {
-        solver.push_binary_row(&[column], &[1]);
-    }
-    let solution = solver.solve().unwrap();
-    let _ = solution.value(2);
-}
-
-#[test]
-#[should_panic(expected = "Solution::is_determined")]
-fn solution_is_determined_rejects_an_out_of_range_column() {
-    let mut solver = Hybrid::<Gf8B>::new(2, 1);
-    for column in 0..2u32 {
-        solver.push_binary_row(&[column], &[1]);
-    }
-    let solution = solver.solve().unwrap();
-    let _ = solution.is_determined(2);
-}
-
 // Presentation-dependent dispatch: the compact dense-block path applies to
 // the measured octet presentations only (GF(2^8) over AES `0x11B` and RS
-// `0x11D`); prime residues, Normal-ordered GF(2^8), and sub-octet binary
-// fields take the general decomposition. All agree with a dense `Ple`.
+// `0x11D`); other presentations take the general decomposition. All agree with
+// dense `Ple`.
 
-type Residue8 = fgf::FiniteField<251, 1>;
-type NormalGf8 = fgf::FiniteField<2, 8, fgf::binary::Normal<{ fgf::binary::AES }, 0x20>>;
-type Gf4Poly13 = fgf::FiniteField<2, 4, fgf::binary::Polynomial<0x13>>;
-
-/// A dense-band system over `F`: LT-degree binary rows over the leading
-/// columns plus `band` dense field rows over all columns, with the trailing
-/// `band` columns pre-inactivated — the shape that selects the compact
-/// dense-block path on the measured octet presentations.
-fn dense_band_system_over<F: FieldBuffer>(
-    n: usize,
-    band: usize,
-    seed: u64,
-) -> (System<F>, Vec<u32>) {
+fn check_dense_band<F: FieldBuffer>(n: usize, band: usize, seed: u64, label: &str) {
     let mut state = seed | 1;
     let x = random_solution::<F>(n, 2, seed ^ 0xB4);
     let mut sys = System::<F>::new(n, 2);
@@ -1839,7 +1791,35 @@ fn dense_band_system_over<F: FieldBuffer>(
         sys.push_consistent(sup, coeffs, &x);
     }
     let initial: Vec<u32> = ((n - band)..n).map(|c| c as u32).collect();
-    (sys, initial)
+    assert_matches_ple_with(&sys, &initial);
+    let eager = sys.build_hybrid_with(&initial).solve().unwrap();
+    let mut hybrid = Hybrid::<F>::with_initial_inactive(sys.n, sys.sym_len(), &initial);
+    let defer_from = sys.rows.len() - band;
+    for (index, (sup, coeffs, rhs)) in sys.rows.iter().enumerate() {
+        if index >= defer_from {
+            hybrid.push_deferred_field_row(sup, coeffs, rhs);
+        } else if coeffs.iter().all(|c| c.is_one()) {
+            hybrid.push_binary_row(sup, rhs);
+        } else {
+            hybrid.push_field_row(sup, coeffs, rhs);
+        }
+    }
+    let deferred = hybrid.solve().unwrap();
+    assert_eq!(eager.rank(), deferred.rank(), "{label} rank seed {seed}");
+    for column in 0..n {
+        assert_eq!(
+            eager.is_determined(column),
+            deferred.is_determined(column),
+            "{label} determined {column} seed {seed}"
+        );
+        if eager.is_determined(column) {
+            assert_eq!(
+                eager.value(column),
+                deferred.value(column),
+                "{label} col {column} seed {seed}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1847,56 +1827,11 @@ fn dense_band_matches_ple_across_presentations() {
     for seed in 0..12u64 {
         let mut st = 0xB4B4_0000 ^ seed;
         let n = 24 + draw(&mut st, 24);
-        let band = 8;
-        for check in [
-            // The measured octet presentations take the compact path.
-            "gf8b", "gf8d",
-            // Every other presentation takes the general decomposition.
-            "residue8", "normal8", "gf4",
-        ] {
-            macro_rules! check_band {
-                ($f:ty) => {{
-                    let (sys, initial) = dense_band_system_over::<$f>(n, band, 0x0F_5EED ^ seed);
-                    assert_matches_ple_with(&sys, &initial);
-                    let eager = sys.build_hybrid_with(&initial).solve().unwrap();
-                    let mut hybrid =
-                        Hybrid::<$f>::with_initial_inactive(sys.n, sys.sym_len(), &initial);
-                    let defer_from = sys.rows.len() - band;
-                    for (index, (sup, coeffs, rhs)) in sys.rows.iter().enumerate() {
-                        if index >= defer_from {
-                            hybrid.push_deferred_field_row(sup, coeffs, rhs);
-                        } else if coeffs.iter().all(|c| c.is_one()) {
-                            hybrid.push_binary_row(sup, rhs);
-                        } else {
-                            hybrid.push_field_row(sup, coeffs, rhs);
-                        }
-                    }
-                    let deferred = hybrid.solve().unwrap();
-                    assert_eq!(eager.rank(), deferred.rank(), "{check} rank seed {seed}");
-                    for column in 0..n {
-                        assert_eq!(
-                            eager.is_determined(column),
-                            deferred.is_determined(column),
-                            "{check} determined {column} seed {seed}"
-                        );
-                        if eager.is_determined(column) {
-                            assert_eq!(
-                                eager.value(column),
-                                deferred.value(column),
-                                "{check} col {column} seed {seed}"
-                            );
-                        }
-                    }
-                }};
-            }
-            match check {
-                "gf8b" => check_band!(Gf8B),
-                "gf8d" => check_band!(Gf8D),
-                "residue8" => check_band!(Residue8),
-                "normal8" => check_band!(NormalGf8),
-                "gf4" => check_band!(Gf4Poly13),
-                _ => unreachable!(),
-            }
-        }
+        let s = 0x0F_5EED ^ seed;
+        check_dense_band::<Gf8B>(n, 8, s, "gf8b");
+        check_dense_band::<Gf8D>(n, 8, s, "gf8d");
+        check_dense_band::<common::Residue8>(n, 8, s, "residue8");
+        check_dense_band::<common::NormalGf8>(n, 8, s, "normal8");
+        check_dense_band::<common::Gf4Poly13>(n, 8, s, "gf4");
     }
 }

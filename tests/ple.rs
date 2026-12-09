@@ -13,7 +13,7 @@ mod common;
 mod oracles;
 
 use common::{FanPaar8, FanPaar16, FanPaar32, FanPaar64, Gf8B, Gf16, Gf32, Gf64};
-use common::{draw, noise};
+use common::{draw, noise, rank_samples};
 use fgf::{Elem, FieldBuffer, FieldElem};
 use gfm::InconsistentError;
 use gfm::dense::{
@@ -58,18 +58,6 @@ fn check_case_all_fields(rows: usize, cols: usize, rank: usize, seed: u64) {
     check_case::<FanPaar16>(rows, cols, rank, seed);
     check_case::<FanPaar32>(rows, cols, rank, seed);
     check_case::<FanPaar64>(rows, cols, rank, seed);
-}
-
-/// Rank samples covering both ends and the middle.
-fn rank_samples(m: usize, n: usize) -> Vec<usize> {
-    let min = m.min(n);
-    let mut v: Vec<usize> = [0, 1, 2, min / 2, min.saturating_sub(1), min]
-        .into_iter()
-        .filter(|&r| r <= min)
-        .collect();
-    v.sort_unstable();
-    v.dedup();
-    v
 }
 
 /// A rank-`rank` matrix with `dead` zero columns prepended: column pivoting

@@ -13,7 +13,7 @@
 mod common;
 
 use common::Gf8B;
-use common::{draw, noise};
+use common::{draw, noise, rank_samples};
 
 use gfm::InconsistentError;
 use gfm::bits::{BitMatrix, Ple, PleScratch, SolveScratch};
@@ -128,20 +128,6 @@ fn naive_identity(n: usize) -> Naive {
 /// A `BitMatrix` of zeros, `rows × cols`.
 fn zeros(rows: usize, cols: usize) -> BitMatrix {
     BitMatrix::zeros(rows, cols).unwrap()
-}
-
-/// Rank samples covering both ends and the middle.
-fn rank_samples(m: usize, n: usize) -> Vec<usize> {
-    let full = m.min(n);
-    let mut s = vec![0, full];
-    if full >= 2 {
-        s.push(full / 2);
-        s.push(1);
-        s.push(full - 1);
-    }
-    s.sort_unstable();
-    s.dedup();
-    s
 }
 
 /// The public-surface cross-domain check: `bits::Ple` and `dense::Ple<Gf8B>`

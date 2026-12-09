@@ -68,35 +68,16 @@ fn naive_field<F: PrimeField>(rows: usize, cols: usize, seed: u64) -> Naive<F> {
         .collect()
 }
 
-/// The `m × r` unit lower triangle with canonical noise below the diagonal.
-fn unit_lower<F: PrimeField>(rows: usize, cols: usize, state: &mut u64) -> Naive<F> {
+/// Unit-triangular matrix (`lower` = unit lower, `!lower` = unit upper).
+fn unit_tri<F: PrimeField>(rows: usize, cols: usize, lower: bool, state: &mut u64) -> Naive<F> {
     (0..rows)
         .map(|i| {
             (0..cols)
-                .map(|t| {
-                    if t < i {
-                        F::elem(state)
-                    } else if t == i {
+                .map(|j| {
+                    if j == i {
                         Elem::<F>::ONE
-                    } else {
-                        Elem::<F>::ZERO
-                    }
-                })
-                .collect()
-        })
-        .collect()
-}
-
-/// The `r × n` unit upper triangle with canonical noise above the diagonal.
-fn unit_upper<F: PrimeField>(rows: usize, cols: usize, state: &mut u64) -> Naive<F> {
-    (0..rows)
-        .map(|t| {
-            (0..cols)
-                .map(|c| {
-                    if c > t {
+                    } else if (lower && j < i) || (!lower && j > i) {
                         F::elem(state)
-                    } else if c == t {
-                        Elem::<F>::ONE
                     } else {
                         Elem::<F>::ZERO
                     }
@@ -108,23 +89,18 @@ fn unit_upper<F: PrimeField>(rows: usize, cols: usize, state: &mut u64) -> Naive
 
 /// A nonsingular `n × n` matrix: the product of two unit triangles.
 fn naive_invertible<F: PrimeField>(n: usize, seed: u64) -> Naive<F> {
-    let mut state = seed | 1;
-    let l = unit_lower::<F>(n, n, &mut state);
-    let u = unit_upper::<F>(n, n, &mut state);
-    naive_mul::<F>(&l, &u)
+    naive_rank_of::<F>(n, n, n, seed)
 }
 
-/// An exact-rank `rows × cols` matrix: `L·U` with `L` unit lower `m × r` and
-/// `U` unit upper `r × n`. The leading `r × r` minor of the product has
-/// determinant one, so the rank is exactly `r`.
+/// An exact-rank `rows × cols` matrix: `L·U` with unit-triangular factors.
 fn naive_rank_of<F: PrimeField>(rows: usize, cols: usize, rank: usize, seed: u64) -> Naive<F> {
     assert!(rank <= rows.min(cols));
     if rank == 0 {
         return (0..rows).map(|_| vec![Elem::<F>::ZERO; cols]).collect();
     }
     let mut state = seed | 1;
-    let l = unit_lower::<F>(rows, rank, &mut state);
-    let u = unit_upper::<F>(rank, cols, &mut state);
+    let l = unit_tri::<F>(rows, rank, true, &mut state);
+    let u = unit_tri::<F>(rank, cols, false, &mut state);
     naive_mul::<F>(&l, &u)
 }
 
@@ -531,8 +507,8 @@ fn check_gemm<F: PrimeField>() {
 fn check_trsm<F: PrimeField>() {
     let n = 5;
     let mut state = 0x7E51 | 1;
-    let l = unit_lower::<F>(n, n, &mut state);
-    let mut u = unit_upper::<F>(n, n, &mut state);
+    let l = unit_tri::<F>(n, n, true, &mut state);
+    let mut u = unit_tri::<F>(n, n, false, &mut state);
     // The upper triangle needs a nonzero diagonal.
     for (i, row) in u.iter_mut().enumerate() {
         if row[i].is_zero() {

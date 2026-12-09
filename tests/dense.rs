@@ -8,7 +8,7 @@ mod oracles;
 
 use common::{FanPaar32, Gf8B, Gf16, Gf64};
 use common::{all_images, draw, noise, perm_from_image, sample_dims};
-use fgf::{Elem, FieldBuffer, FieldElem};
+use fgf::{Elem, FieldBuffer};
 use gfm::CapacityError;
 use gfm::dense::{ALIGN, Matrix, Perm, Ple, SmallMatrix, SolveScratch};
 use gfm::internals::MatrixInternals;
@@ -363,36 +363,25 @@ fn capacity_errors_are_exact() {
 }
 
 #[test]
-#[should_panic(expected = "Matrix::from_rows")]
-fn from_rows_rejects_ragged_data() {
-    let _ = Matrix::<Gf16>::from_rows(2, 3, &[0u8; 7]);
-}
-
-#[test]
-#[should_panic(expected = "Matrix::from_rows")]
-fn from_rows_rejects_wrong_element_count() {
-    let _ = Matrix::<Gf8B>::from_rows(2, 3, &[0u8; 5]);
-}
-
-#[test]
-#[should_panic(expected = "Matrix::from_rows")]
-fn from_rows_rejects_an_overflowing_packed_length_before_geometry() {
-    let _ = Matrix::<Gf8B>::from_rows(usize::MAX, 2, &[]);
-}
-
-#[test]
-#[should_panic(expected = "Matrix::apply_row_perm")]
-fn apply_row_perm_rejects_mismatched_length() {
-    let mut m = Matrix::<Gf8B>::zeros(4, 4).unwrap();
-    fill_noise(&mut m, 0x42);
-    m.apply_row_perm(&Perm::identity(3));
-}
-
-#[test]
-#[should_panic(expected = "Matrix::apply_row_perm_inv")]
-fn apply_row_perm_inv_rejects_mismatched_length() {
-    let mut m = Matrix::<Gf8B>::zeros(4, 5).unwrap();
-    m.apply_row_perm_inv(&Perm::identity(3));
+fn matrix_from_rows_and_perm_preconditions_panic() {
+    common::assert_panics_with("Matrix::from_rows", || {
+        let _ = Matrix::<Gf16>::from_rows(2, 3, &[0u8; 7]);
+    });
+    common::assert_panics_with("Matrix::from_rows", || {
+        let _ = Matrix::<Gf8B>::from_rows(2, 3, &[0u8; 5]);
+    });
+    common::assert_panics_with("Matrix::from_rows", || {
+        let _ = Matrix::<Gf8B>::from_rows(usize::MAX, 2, &[]);
+    });
+    common::assert_panics_with("Matrix::apply_row_perm", || {
+        let mut m = Matrix::<Gf8B>::zeros(4, 4).unwrap();
+        fill_noise(&mut m, 0x42);
+        m.apply_row_perm(&Perm::identity(3));
+    });
+    common::assert_panics_with("Matrix::apply_row_perm_inv", || {
+        let mut m = Matrix::<Gf8B>::zeros(4, 5).unwrap();
+        m.apply_row_perm_inv(&Perm::identity(3));
+    });
 }
 
 #[test]
@@ -690,12 +679,30 @@ fn mul_into_and_mul_add_match_the_naive_product() {
 }
 
 #[test]
-#[should_panic(expected = "mul_into")]
-fn mul_rejects_mismatched_shapes() {
-    let a = Matrix::<Gf16>::zeros(3, 4).unwrap();
-    let b = Matrix::<Gf16>::zeros(3, 4).unwrap();
-    let mut out = Matrix::<Gf16>::zeros(3, 4).unwrap();
-    gfm::dense::mul_into(&mut out, &a, &b);
+fn dense_op_and_view_preconditions_panic() {
+    common::assert_panics_with("mul_into", || {
+        let a = Matrix::<Gf16>::zeros(3, 4).unwrap();
+        let b = Matrix::<Gf16>::zeros(3, 4).unwrap();
+        let mut out = Matrix::<Gf16>::zeros(3, 4).unwrap();
+        gfm::dense::mul_into(&mut out, &a, &b);
+    });
+    common::assert_panics_with("solve_upper_assign", || {
+        let mut u = Matrix::<Gf8B>::zeros(2, 2).unwrap();
+        u.set(0, 1, Elem::<Gf8B>::ONE);
+        let mut b = Matrix::<Gf8B>::zeros(2, 1).unwrap();
+        gfm::dense::solve_upper_assign(&mut b, &u);
+    });
+    common::assert_panics_with("ViewMut::get", || {
+        let mut ple = Ple::decompose(Matrix::<Gf8B>::zeros(1, 1).unwrap());
+        ple.redecompose(|view| {
+            let _ = view.get(0, 1);
+        });
+    });
+    common::assert_panics_with("solve_lower_unit_assign", || {
+        let l = Matrix::<Gf8B>::zeros(2, 2).unwrap();
+        let mut b = Matrix::<Gf8B>::zeros(3, 1).unwrap();
+        gfm::dense::solve_lower_unit_assign(&mut b, &l);
+    });
 }
 
 #[test]
@@ -733,32 +740,6 @@ fn triangular_solves_round_trip_against_the_product() {
     gfm::dense::solve_upper_assign(&mut y, &u);
     gfm::dense::mul_into(&mut prod, &u, &y);
     assert_eq!(oracles::naive_of(&prod), b_naive, "U·Y == B");
-}
-
-#[test]
-#[should_panic(expected = "solve_upper_assign")]
-fn upper_solve_rejects_a_zero_diagonal() {
-    let mut u = Matrix::<Gf8B>::zeros(2, 2).unwrap();
-    u.set(0, 1, Elem::<Gf8B>::ONE);
-    let mut b = Matrix::<Gf8B>::zeros(2, 1).unwrap();
-    gfm::dense::solve_upper_assign(&mut b, &u);
-}
-
-#[test]
-#[should_panic(expected = "ViewMut::get")]
-fn view_rejects_an_out_of_range_index() {
-    let mut ple = Ple::decompose(Matrix::<Gf8B>::zeros(1, 1).unwrap());
-    ple.redecompose(|view| {
-        let _ = view.get(0, 1);
-    });
-}
-
-#[test]
-#[should_panic(expected = "solve_lower_unit_assign")]
-fn triangular_solves_reject_a_row_mismatch() {
-    let l = Matrix::<Gf8B>::zeros(2, 2).unwrap();
-    let mut b = Matrix::<Gf8B>::zeros(3, 1).unwrap();
-    gfm::dense::solve_lower_unit_assign(&mut b, &l);
 }
 
 #[test]
@@ -881,42 +862,25 @@ mod physical {
 }
 
 #[test]
-#[should_panic(expected = "Perm::record_swap")]
-fn perm_record_swap_rejects_a_backward_position() {
-    let mut p = Perm::identity(3);
-    p.record_swap(1, 0);
-}
-
-#[test]
-#[should_panic(expected = "Perm::apply")]
-fn perm_apply_rejects_a_length_mismatch() {
-    Perm::identity(2).apply(&mut [0usize; 3]);
-}
-
-#[test]
-#[should_panic(expected = "Perm::apply_inv")]
-fn perm_apply_inv_rejects_a_length_mismatch() {
-    Perm::identity(2).apply_inv(&mut [0usize; 3]);
-}
-
-#[test]
-#[should_panic(expected = "Perm::compose")]
-fn perm_compose_rejects_a_length_mismatch() {
-    let _ = Perm::identity(2).compose(&Perm::identity(3));
-}
-
-#[test]
-#[should_panic(expected = "SmallMatrix::get")]
-fn small_get_rejects_out_of_range_indices() {
-    let small = SmallMatrix::<Gf8B, 3>::zeros();
-    let _ = small.get(3, 0);
-}
-
-#[test]
-#[should_panic(expected = "SmallMatrix::set")]
-fn small_set_rejects_out_of_range_indices() {
-    let mut small = SmallMatrix::<Gf8B, 3>::zeros();
-    small.set(0, 3, Elem::<Gf8B>::ONE);
+fn perm_and_small_preconditions_panic() {
+    common::assert_panics_with("Perm::record_swap", || {
+        Perm::identity(3).record_swap(1, 0);
+    });
+    common::assert_panics_with("Perm::apply", || {
+        Perm::identity(2).apply(&mut [0usize; 3]);
+    });
+    common::assert_panics_with("Perm::apply_inv", || {
+        Perm::identity(2).apply_inv(&mut [0usize; 3]);
+    });
+    common::assert_panics_with("Perm::compose", || {
+        let _ = Perm::identity(2).compose(&Perm::identity(3));
+    });
+    common::assert_panics_with("SmallMatrix::get", || {
+        let _ = SmallMatrix::<Gf8B, 3>::zeros().get(3, 0);
+    });
+    common::assert_panics_with("SmallMatrix::set", || {
+        SmallMatrix::<Gf8B, 3>::zeros().set(0, 3, Elem::<Gf8B>::ONE);
+    });
 }
 
 #[test]
@@ -937,50 +901,11 @@ fn upper_solve_zero_diagonal_leaves_the_rhs_untouched() {
 
 // Presentation-dependent dispatch: the compact one-byte shadow path is
 // limited to the measured octet presentations (GF(2^8) over AES `0x11B`
-// and RS `0x11D`); every other one-byte presentation — prime residues,
-// Normal-ordered GF(2^8), sub-octet binary fields — takes the general
+// and RS `0x11D`); every other one-byte presentation takes the general
 // `Elem<F>` path. All of them must agree with `Ple`.
 
-type Residue8 = fgf::FiniteField<251, 1>;
-type NormalGf8 = fgf::FiniteField<2, 8, fgf::binary::Normal<{ fgf::binary::AES }, 0x20>>;
-type Gf4Poly13 = fgf::FiniteField<2, 4, fgf::binary::Polynomial<0x13>>;
-
-fn random_elem<F: fgf::FieldBuffer>(state: &mut u64) -> Elem<F> {
-    let bytes = draw(state, u64::MAX as usize).to_le_bytes();
-    F::decode(&bytes[..F::BYTES])
-}
-
-/// A full-rank `K × K` unit-lower times unit-upper product.
-#[allow(clippy::needless_range_loop)]
-fn full_rank_square<F: fgf::FieldBuffer, const K: usize>(seed: u64) -> Matrix<F> {
-    let mut state = seed | 1;
-    let mut lower = [[Elem::<F>::ZERO; K]; K];
-    let mut upper = lower;
-    for row in 0..K {
-        lower[row][row] = Elem::<F>::ONE;
-        upper[row][row] = Elem::<F>::ONE;
-        for col in 0..row {
-            lower[row][col] = random_elem::<F>(&mut state);
-        }
-        for col in (row + 1)..K {
-            upper[row][col] = random_elem::<F>(&mut state);
-        }
-    }
-    let mut matrix = Matrix::<F>::zeros(K, K).unwrap();
-    for row in 0..K {
-        for col in 0..K {
-            let mut value = Elem::<F>::ZERO;
-            for term in 0..K {
-                value = value.add(lower[row][term].mul(upper[term][col]));
-            }
-            matrix.set(row, col, value);
-        }
-    }
-    matrix
-}
-
 fn check_small_solve_over<F: fgf::FieldBuffer, const K: usize>(seed: u64) {
-    let matrix = full_rank_square::<F, K>(seed);
+    let matrix = oracles::crate_matrix(&oracles::naive_with_rank::<F>(K, K, K, seed));
     let rhs_bytes = noise(K * 3 * F::BYTES, 0x0052 ^ K as u64 ^ seed);
     let rhs = Matrix::<F>::from_rows(K, 3, &rhs_bytes).unwrap();
     let small = SmallMatrix::<F, K>::from_matrix(&matrix);
@@ -995,7 +920,7 @@ fn check_small_solve_over<F: fgf::FieldBuffer, const K: usize>(seed: u64) {
 }
 
 fn check_small_rank_over<F: fgf::FieldBuffer, const K: usize>(seed: u64) {
-    let mut matrix = full_rank_square::<F, K>(seed);
+    let mut matrix = oracles::crate_matrix(&oracles::naive_with_rank::<F>(K, K, K, seed));
     for col in 0..K {
         matrix.set(K - 1, col, Elem::<F>::ZERO);
     }
@@ -1003,18 +928,21 @@ fn check_small_rank_over<F: fgf::FieldBuffer, const K: usize>(seed: u64) {
         matrix.set(row, K - 1, Elem::<F>::ZERO);
     }
     let small = SmallMatrix::<F, K>::from_matrix(&matrix);
-    let expected = Ple::decompose(matrix).rank();
-    assert_eq!(small.rank(), expected, "rank mismatch at K={K}");
+    assert_eq!(
+        small.rank(),
+        Ple::decompose(matrix).rank(),
+        "rank mismatch at K={K}"
+    );
 }
 
 #[test]
 fn small_matrix_matches_ple_across_presentations() {
     check_small_solve_over::<common::Gf8D, 13>(0x1D01);
-    check_small_solve_over::<Residue8, 13>(0x1D02);
-    check_small_solve_over::<NormalGf8, 13>(0x1D03);
-    check_small_solve_over::<Gf4Poly13, 13>(0x1D04);
+    check_small_solve_over::<common::Residue8, 13>(0x1D02);
+    check_small_solve_over::<common::NormalGf8, 13>(0x1D03);
+    check_small_solve_over::<common::Gf4Poly13, 13>(0x1D04);
     check_small_rank_over::<common::Gf8D, 17>(0x1D11);
-    check_small_rank_over::<Residue8, 17>(0x1D12);
-    check_small_rank_over::<NormalGf8, 17>(0x1D13);
-    check_small_rank_over::<Gf4Poly13, 17>(0x1D14);
+    check_small_rank_over::<common::Residue8, 17>(0x1D12);
+    check_small_rank_over::<common::NormalGf8, 17>(0x1D13);
+    check_small_rank_over::<common::Gf4Poly13, 17>(0x1D14);
 }
