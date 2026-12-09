@@ -104,9 +104,9 @@ Matrix and echelon constructors return `CapacityError` when the requested
 geometry cannot be represented. A malformed operand shape panics naming
 the operation.
 
-The [dense module](https://docs.rs/gfm/2.0.0/gfm/dense/index.html) defines the
+The [dense module](https://docs.rs/gfm/latest/gfm/dense/index.html) defines the
 field-element matrix API; the
-[bits module](https://docs.rs/gfm/2.0.0/gfm/bits/index.html) provides the GF(2)
+[bits module](https://docs.rs/gfm/latest/gfm/bits/index.html) provides the GF(2)
 counterpart.
 
 ## Streaming and sparse systems
@@ -130,8 +130,8 @@ A graph crate or codec feeds its own equation store through
 `solve_into` re-analyzes the system; `replace_rhs` and `resolve_into` explicitly
 reuse coefficient analysis for changed payloads.
 
-The [incremental module](https://docs.rs/gfm/2.0.0/gfm/incremental/index.html)
-and [hybrid module](https://docs.rs/gfm/2.0.0/gfm/hybrid/index.html) define
+The [incremental module](https://docs.rs/gfm/latest/gfm/incremental/index.html)
+and [hybrid module](https://docs.rs/gfm/latest/gfm/hybrid/index.html) define
 input validation, storage reuse, and solution access.
 
 ## Features
@@ -174,37 +174,32 @@ Dense rows use `fgf`'s little-endian field encodings. `Matrix<F>` owns a
 multiple of 64 bytes. Logical row exchanges use a row map; `compact_rows`
 restores contiguous physical row order.
 
-The crate forbids unsafe Rust. Its dependencies supply the architecture-specific
-row kernels. Safe memory access does not imply constant-time execution:
-data-dependent pivots, scheduling, and field operations remain visible to
-timing analysis.
+The library enforces `#![forbid(unsafe_code)]`; its dependencies supply the
+architecture-specific row kernels (see [UNSAFE.md](https://github.com/nanithefkuc/gfm/blob/main/UNSAFE.md)
+for the test-only allocation-counting adapter). Safe memory access does not
+imply constant-time execution: data-dependent pivots, scheduling, and field
+operations remain visible to timing analysis.
 
 ## Performance
 
 [BENCHMARKS.md](https://github.com/nanithefkuc/gfm/blob/main/BENCHMARKS.md)
 records public-operation measurements and competitor comparisons. The public
 benchmark targets are `hybrid` and `rfc_scale`; `tuning` and `parallel` also
-exercise implementation details whose timings stay outside the public record:
-
-```sh
-FEC_GOLDEN_CORE=3 RAYON_NUM_THREADS=1 just bench-save hybrid
-FEC_GOLDEN_CORE=3 RAYON_NUM_THREADS=1 just bench hybrid
-```
-
-The competitor harness links external libraries and is separate from the
-published crate. The measurement record lists its reproduction requirements.
+exercise implementation details whose timings stay outside the public record.
+Pin benchmark runs to an isolated core via `ETALE_CORE` with
+`RAYON_NUM_THREADS=1`; see `BENCHMARKS.md` for reproduction commands and
+competitor harness requirements.
 
 ## Building
 
-From the repository, `just` provides the build and verification commands:
-
 ```sh
-just build       # release build with all features
-just features    # no-default, default, and all-feature tests
-just test
-just doc
-just validate    # complete CI gate, including coverage
+cargo build
+cargo test --all-features
 ```
+
+From the repository, [`just`](https://github.com/casey/just) provides the full
+verification surface (`just --list`): `just test` runs the test suite and
+`just validate` runs the complete pull-request gate, including coverage.
 
 ## License
 
