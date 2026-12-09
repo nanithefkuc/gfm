@@ -16,6 +16,9 @@ pub type FanPaar64 = fgf::FiniteField<2, 64, fgf::extension::Extension<fgf::bina
 pub type Mersenne31 = fgf::prime::Mersenne31;
 pub type Goldilocks = fgf::prime::Goldilocks;
 pub type QuadMersenne31 = fgf::extension::QuadMersenne31;
+pub type Residue8 = fgf::FiniteField<251, 1>;
+pub type NormalGf8 = fgf::FiniteField<2, 8, fgf::binary::Normal<{ fgf::binary::AES }, 0x20>>;
+pub type Gf4Poly13 = fgf::FiniteField<2, 4, fgf::binary::Polynomial<0x13>>;
 
 /// `len` deterministic pseudo-random bytes from `seed`.
 pub fn noise(len: usize, seed: u64) -> Vec<u8> {
@@ -108,4 +111,30 @@ pub fn straddling_dims(elem_bytes: usize, align: usize) -> Vec<(usize, usize)> {
         }
     }
     dims
+}
+
+/// Rank samples covering both ends and the middle.
+pub fn rank_samples(m: usize, n: usize) -> Vec<usize> {
+    let min = m.min(n);
+    let mut v: Vec<usize> = [0, 1, 2, min / 2, min.saturating_sub(1), min]
+        .into_iter()
+        .filter(|&r| r <= min)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Asserts that `f` panics with a message containing `expected`.
+pub fn assert_panics_with(expected: &str, f: impl FnOnce() + std::panic::UnwindSafe) {
+    let err = std::panic::catch_unwind(f).expect_err("expected panic");
+    let msg = err
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert!(
+        msg.contains(expected),
+        "expected panic containing {expected:?}, got {msg:?}"
+    );
 }

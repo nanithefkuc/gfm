@@ -70,16 +70,16 @@ fn constructors_and_accessors() {
             }
         }
         for r in 0..rows {
-            let expected: Vec<u8> = bits[r * row_bytes(cols)..(r + 1) * row_bytes(cols)]
+            let row = &bits[r * row_bytes(cols)..(r + 1) * row_bytes(cols)];
+            let expected: Vec<u8> = row
                 .iter()
                 .enumerate()
                 .map(|(i, &b)| {
-                    let flip = if i == row_bytes(cols) - 1 {
+                    b ^ if i == row.len() - 1 {
                         live_mask(cols)
                     } else {
                         u8::MAX
-                    };
-                    b ^ flip
+                    }
                 })
                 .collect();
             assert_eq!(m.row(r), &expected[..]);
@@ -142,6 +142,21 @@ fn self_swaps_and_the_compaction_after_them_change_nothing() {
     assert_eq!(bits, snapshot);
 }
 
+/// Applies `p`, checks rows move per `image`, compacts, and checks the
+/// materialized rows.
+fn check_perm_compact(m: &mut BitMatrix, p: &Perm, image: &[usize]) {
+    let before: Vec<Vec<u8>> = (0..m.rows()).map(|r| m.row(r).to_vec()).collect();
+    m.apply_row_perm(p);
+    for (x, &src) in image.iter().enumerate() {
+        assert_eq!(m.row(x), &before[src][..], "permuted row {x}");
+    }
+    let logical: Vec<Vec<u8>> = (0..m.rows()).map(|r| m.row(r).to_vec()).collect();
+    m.compact_rows();
+    for (r, expected) in logical.iter().enumerate() {
+        assert_eq!(m.row(r), &expected[..], "compacted row {r}");
+    }
+}
+
 #[test]
 fn permute_and_compact_preserve_logical_content() {
     // Exhaustive over every permutation of up to 4 rows, then a spread of
@@ -149,16 +164,7 @@ fn permute_and_compact_preserve_logical_content() {
     for n in 1..=4usize {
         for image in common::all_images(n) {
             let mut m = BitMatrix::from_rows(n, 70, &row_bits(n, 70, 0x77)).unwrap();
-            let before: Vec<Vec<u8>> = (0..n).map(|r| m.row(r).to_vec()).collect();
-            m.apply_row_perm(&common::perm_from_image(&image));
-            let logical: Vec<Vec<u8>> = (0..n).map(|r| m.row(r).to_vec()).collect();
-            for (x, &src) in image.iter().enumerate() {
-                assert_eq!(m.row(x), &before[src][..], "permuted row {x}");
-            }
-            m.compact_rows();
-            for (r, expected) in logical.iter().enumerate() {
-                assert_eq!(m.row(r), &expected[..], "compacted row {r}");
-            }
+            check_perm_compact(&mut m, &common::perm_from_image(&image), &image);
         }
     }
     let rows = 14;
@@ -170,16 +176,7 @@ fn permute_and_compact_preserve_logical_content() {
     }
     let mut image: Vec<usize> = (0..rows).collect();
     p.apply(&mut image);
-    let before: Vec<Vec<u8>> = (0..rows).map(|r| m.row(r).to_vec()).collect();
-    m.apply_row_perm(&p);
-    for (x, &src) in image.iter().enumerate() {
-        assert_eq!(m.row(x), &before[src][..], "row {x}");
-    }
-    let logical: Vec<Vec<u8>> = (0..rows).map(|r| m.row(r).to_vec()).collect();
-    m.compact_rows();
-    for (r, expected) in logical.iter().enumerate() {
-        assert_eq!(m.row(r), &expected[..], "row {r}");
-    }
+    check_perm_compact(&mut m, &p, &image);
 }
 
 #[test]
@@ -201,29 +198,21 @@ fn capacity_errors_are_exact() {
 }
 
 #[test]
-#[should_panic(expected = "BitMatrix::from_rows")]
-fn from_rows_rejects_wrong_byte_count() {
-    let _ = BitMatrix::from_rows(2, 70, &[0u8; 5]);
-}
-
-#[test]
-#[should_panic(expected = "BitMatrix::from_rows")]
-fn from_rows_rejects_an_overflowing_packed_length_before_geometry() {
-    let _ = BitMatrix::from_rows(usize::MAX, 9, &[]);
-}
-
-#[test]
-#[should_panic(expected = "BitMatrix::apply_row_perm")]
-fn apply_row_perm_rejects_mismatched_length() {
-    let mut m = BitMatrix::from_rows(4, 40, &row_bits(4, 40, 0x42)).unwrap();
-    m.apply_row_perm(&Perm::identity(3));
-}
-
-#[test]
-#[should_panic(expected = "BitMatrix::apply_row_perm_inv")]
-fn apply_row_perm_inv_rejects_mismatched_length() {
-    let mut m = BitMatrix::from_rows(4, 13, &row_bits(4, 13, 0xE200)).unwrap();
-    m.apply_row_perm_inv(&Perm::identity(5));
+fn malformed_operands_panic_with_named_operations() {
+    common::assert_panics_with("BitMatrix::from_rows", || {
+        let _ = BitMatrix::from_rows(2, 70, &[0u8; 5]);
+    });
+    common::assert_panics_with("BitMatrix::from_rows", || {
+        let _ = BitMatrix::from_rows(usize::MAX, 9, &[]);
+    });
+    common::assert_panics_with("BitMatrix::apply_row_perm", || {
+        let mut m = BitMatrix::from_rows(4, 40, &row_bits(4, 40, 0x42)).unwrap();
+        m.apply_row_perm(&Perm::identity(3));
+    });
+    common::assert_panics_with("BitMatrix::apply_row_perm_inv", || {
+        let mut m = BitMatrix::from_rows(4, 13, &row_bits(4, 13, 0xE200)).unwrap();
+        m.apply_row_perm_inv(&Perm::identity(5));
+    });
 }
 
 #[test]
@@ -248,7 +237,7 @@ mod physical {
             let mut m = BitMatrix::from_rows(rows, cols, &row_bits(rows, cols, 0x5EED)).unwrap();
             assert_eq!(m.base_addr() % ALIGN, 0, "base at ({rows}, {cols})");
             assert_eq!(m.pitch() % ALIGN, 0, "pitch at ({rows}, {cols})");
-            assert!(m.pitch() * 8 >= cols, "pitch covers at ({rows}, {cols})",);
+            assert!(m.pitch() * 8 >= cols, "pitch covers at ({rows}, {cols})");
             assert_padding_zero(&m);
             let mut state = 0xD00D_u64;
             if rows > 0 {
@@ -281,12 +270,12 @@ mod physical {
                 assert_eq!(
                     row[live - 1] & !mask,
                     0,
-                    "stray bits in last live byte at row {r}",
+                    "stray bits in last live byte at row {r}"
                 );
             }
             assert!(
                 row[live..].iter().all(|&b| b == 0),
-                "padding bytes nonzero at row {r}",
+                "padding bytes nonzero at row {r}"
             );
         }
     }

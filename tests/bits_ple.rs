@@ -13,7 +13,7 @@
 mod common;
 
 use common::Gf8B;
-use common::{draw, noise};
+use common::{draw, noise, rank_samples};
 
 use gfm::InconsistentError;
 use gfm::bits::{BitMatrix, Ple, PleScratch, SolveScratch};
@@ -64,11 +64,7 @@ fn naive_noise(rows: usize, cols: usize, seed: u64) -> Naive {
 fn with_dead_leading(rows: usize, cols: usize, dead: usize, rank: usize, seed: u64) -> Naive {
     naive_with_rank(rows, cols - dead, rank, seed)
         .into_iter()
-        .map(|row| {
-            let mut out = vec![false; dead];
-            out.extend(row);
-            out
-        })
+        .map(|row| vec![false; dead].into_iter().chain(row).collect())
         .collect()
 }
 
@@ -130,18 +126,38 @@ fn zeros(rows: usize, cols: usize) -> BitMatrix {
     BitMatrix::zeros(rows, cols).unwrap()
 }
 
-/// Rank samples covering both ends and the middle.
-fn rank_samples(m: usize, n: usize) -> Vec<usize> {
-    let full = m.min(n);
-    let mut s = vec![0, full];
-    if full >= 2 {
-        s.push(full / 2);
-        s.push(1);
-        s.push(full - 1);
+/// Asserts a `BitMatrix` and its `Gf8B` twin agree bit-for-bit.
+fn assert_bits_eq(bits: &BitMatrix, dense: &Matrix<Gf8B>, what: &str) {
+    for i in 0..bits.rows() {
+        for j in 0..bits.cols() {
+            assert_eq!(bits.get(i, j), dense.get(i, j).is_one(), "{what} ({i},{j})");
+        }
     }
-    s.sort_unstable();
-    s.dedup();
-    s
+}
+
+/// The RREF is genuinely reduced: exactly `rank` nonzero rows, each with a
+/// leading one whose column holds no other one.
+fn assert_rref_reduced(rref: &Naive, rank: usize) {
+    let nonzero: Vec<&Vec<bool>> = rref.iter().filter(|r| r.iter().any(|&b| b)).collect();
+    assert_eq!(
+        nonzero.len(),
+        rank,
+        "rref has the wrong number of pivot rows"
+    );
+    for row in &nonzero {
+        let lead = row.iter().position(|&b| b).unwrap();
+        let ones = rref.iter().filter(|r| r[lead]).count();
+        assert_eq!(ones, 1, "pivot column {lead} is not reduced");
+    }
+}
+
+/// Asserts a mutated matrix keeps the base decomposition's rank.
+fn assert_rank_preserved(mutated: &Naive, cols: usize, base: usize, what: &str) {
+    assert_eq!(
+        Ple::decompose(bit_matrix(mutated, cols), &mut PleScratch::new()).rank(),
+        base,
+        "{what} changed rank"
+    );
 }
 
 /// The public-surface cross-domain check: `bits::Ple` and `dense::Ple<Gf8B>`
@@ -162,63 +178,35 @@ fn check_case(rows: usize, cols: usize, rank: usize, seed: u64) {
         "column rank profile"
     );
 
-    // RREF agrees bit-for-bit with the dense domain.
+    // RREF agrees bit-for-bit with the dense domain and is genuinely reduced.
     let mut r_bits = zeros(rows, cols);
     bits.rref_into(&mut r_bits);
     let mut r_dense = Matrix::<Gf8B>::zeros(rows, cols).unwrap();
     dense.rref_into(&mut r_dense);
-    for i in 0..rows {
-        for j in 0..cols {
-            assert_eq!(
-                r_bits.get(i, j),
-                r_dense.get(i, j).is_one(),
-                "rref ({i},{j})"
-            );
-        }
-    }
-
-    // Independent of the dense oracle: the RREF is genuinely reduced —
-    // exactly `rank` nonzero rows, each with a leading one whose column holds
-    // no other one — and it spans the row space of `A` (same rank when the
-    // two row sets are stacked).
+    assert_bits_eq(&r_bits, &r_dense, "rref");
     let rref = naive_of(&r_bits);
-    let nonzero: Vec<&Vec<bool>> = rref.iter().filter(|r| r.iter().any(|&b| b)).collect();
-    assert_eq!(
-        nonzero.len(),
-        rank,
-        "rref has the wrong number of pivot rows"
-    );
-    for row in &nonzero {
-        let lead = row.iter().position(|&b| b).unwrap();
-        let ones = rref.iter().filter(|r| r[lead]).count();
-        assert_eq!(ones, 1, "pivot column {lead} is not reduced");
-    }
+    assert_rref_reduced(&rref, rank);
+
+    // The RREF spans the row space of `A`: same rank when the two row sets
+    // are stacked.
     let mut stacked = a.clone();
     stacked.extend(rref.iter().cloned());
     let stacked_rank = Ple::decompose(bit_matrix(&stacked, cols), &mut PleScratch::new()).rank();
     assert_eq!(stacked_rank, rank, "rref does not span the row space of A");
 
-    // Kernel: agrees with dense, is a kernel, and has the right dimension.
+    // Kernel: agrees with dense, is a kernel, has the right dimension, and
+    // the basis itself is independent.
     let kdim = cols - rank;
     let mut k_bits = zeros(cols, kdim);
     bits.right_kernel_into(&mut k_bits);
     let mut k_dense = Matrix::<Gf8B>::zeros(cols, kdim).unwrap();
     dense.right_kernel_into(&mut k_dense);
-    for i in 0..cols {
-        for j in 0..kdim {
-            assert_eq!(
-                k_bits.get(i, j),
-                k_dense.get(i, j).is_one(),
-                "kernel ({i},{j})"
-            );
-        }
-    }
+    assert_bits_eq(&k_bits, &k_dense, "kernel");
     let product = naive_mul(&a, &naive_of(&k_bits));
-    for row in &product {
-        assert!(row.iter().all(|&b| !b), "A·kernel is not zero");
-    }
-    // The kernel basis is independent: fed back through `Ple` it has full
-    // rank `kdim`.
+    assert!(
+        product.iter().all(|row| row.iter().all(|&b| !b)),
+        "A·kernel is not zero"
+    );
     if kdim > 0 {
         let basis_rank = Ple::decompose(k_bits.clone(), &mut PleScratch::new()).rank();
         assert_eq!(basis_rank, kdim, "kernel basis is rank-deficient");
@@ -269,33 +257,14 @@ fn rref_skips_dead_leading_columns() {
                 bits.col_rank_profile().iter().all(|&c| c >= dead),
                 "profile reaches into dead columns"
             );
-            // The RREF is genuinely reduced: one leading one per nonzero
-            // row, zeros elsewhere in its column.
+            // The RREF is genuinely reduced and agrees with the dense twin.
             let mut r_bits = zeros(rows, cols);
             bits.rref_into(&mut r_bits);
-            let nonzero = (0..rows)
-                .filter(|&r| (0..cols).any(|c| r_bits.get(r, c)))
-                .count();
-            assert_eq!(nonzero, rank, "wrong number of pivot rows");
-            for r in 0..rows {
-                if let Some(lead) = (0..cols).find(|&c| r_bits.get(r, c)) {
-                    let ones = (0..rows).filter(|&rr| r_bits.get(rr, lead)).count();
-                    assert_eq!(ones, 1, "pivot column {lead} is not reduced");
-                }
-            }
-            // And it agrees with the dense twin bit for bit.
+            assert_rref_reduced(&naive_of(&r_bits), rank);
             let dense = DensePle::decompose(dense_matrix(&a, cols));
             let mut r_dense = Matrix::<Gf8B>::zeros(rows, cols).unwrap();
             dense.rref_into(&mut r_dense);
-            for r in 0..rows {
-                for c in 0..cols {
-                    assert_eq!(
-                        r_bits.get(r, c),
-                        r_dense.get(r, c).is_one(),
-                        "rref ({r}, {c})"
-                    );
-                }
-            }
+            assert_bits_eq(&r_bits, &r_dense, "rref");
         }
     }
 }
@@ -334,11 +303,7 @@ fn rank_is_invariant() {
                 let (i, j) = (draw(&mut st, m), draw(&mut st, m));
                 b.swap(i, j);
             }
-            assert_eq!(
-                Ple::decompose(bit_matrix(&b, n), &mut PleScratch::new()).rank(),
-                base,
-                "row swap changed rank"
-            );
+            assert_rank_preserved(&b, n, base, "row swap");
 
             // Column swap.
             let mut c = a.clone();
@@ -348,11 +313,7 @@ fn rank_is_invariant() {
                     row.swap(i, j);
                 }
             }
-            assert_eq!(
-                Ple::decompose(bit_matrix(&c, n), &mut PleScratch::new()).rank(),
-                base,
-                "column swap changed rank"
-            );
+            assert_rank_preserved(&c, n, base, "column swap");
 
             // Add row src into row dst.
             let mut d = a.clone();
@@ -366,11 +327,7 @@ fn rank_is_invariant() {
                     d[dst][k] ^= d[src][k];
                 }
             }
-            assert_eq!(
-                Ple::decompose(bit_matrix(&d, n), &mut PleScratch::new()).rank(),
-                base,
-                "row addition changed rank"
-            );
+            assert_rank_preserved(&d, n, base, "row addition");
         }
     }
 }
@@ -399,10 +356,17 @@ fn inverse_round_trips() {
         let ple = Ple::decompose(bit_matrix(&a, n), &mut PleScratch::new());
         let mut inv = zeros(n, n);
         ple.inverse_into(&mut inv).expect("full rank inverts");
-        let product = naive_mul(&a, &naive_of(&inv));
-        assert_eq!(product, naive_identity(n), "A·A⁻¹ != I at n={n}");
-        let product = naive_mul(&naive_of(&inv), &a);
-        assert_eq!(product, naive_identity(n), "A⁻¹·A != I at n={n}");
+        let inv_naive = naive_of(&inv);
+        assert_eq!(
+            naive_mul(&a, &inv_naive),
+            naive_identity(n),
+            "A·A⁻¹ != I at n={n}"
+        );
+        assert_eq!(
+            naive_mul(&inv_naive, &a),
+            naive_identity(n),
+            "A⁻¹·A != I at n={n}"
+        );
     }
 }
 
@@ -448,15 +412,17 @@ fn solve_consistent_systems() {
             let nrhs = 3;
             let x = naive_noise(n, nrhs, 0x3D00 ^ ((m << 8 | n | rank << 16) as u64));
             let b = naive_mul(&a, &x);
-            let amat = bit_matrix(&a, n);
-            let ple = Ple::decompose(amat, &mut PleScratch::new());
+            let ple = Ple::decompose(bit_matrix(&a, n), &mut PleScratch::new());
             let mut out = zeros(n, nrhs);
             ple.solve_into(&bit_matrix(&b, nrhs), &mut out, &mut SolveScratch::new())
                 .expect("system is consistent by construction");
             // The returned x' need not equal x when rank-deficient, but must
             // satisfy A·x' == b.
-            let checked = naive_mul(&a, &naive_of(&out));
-            assert_eq!(checked, b, "A·x' != b at ({m},{n}) rank {rank}");
+            assert_eq!(
+                naive_mul(&a, &naive_of(&out)),
+                b,
+                "A·x' != b at ({m},{n}) rank {rank}"
+            );
         }
     }
 }
@@ -467,8 +433,7 @@ fn solve_reports_genuine_inconsistency() {
     // space: force a zero row on the left with a one on the right.
     let (m, n, rank) = (12, 8, 5);
     let a = naive_with_rank(m, n, rank, 0x7799);
-    let amat = bit_matrix(&a, n);
-    let ple = Ple::decompose(amat, &mut PleScratch::new());
+    let ple = Ple::decompose(bit_matrix(&a, n), &mut PleScratch::new());
     // Build b as A·x, then flip one entry in a dependent (tail) row so the
     // system becomes inconsistent.
     let x = naive_noise(n, 1, 0x8801);
@@ -696,15 +661,7 @@ mod byte_for_byte {
                 assert_eq!(bits.pivot_rows(), dense.pivot_rows());
                 assert_eq!(bits.col_rank_profile(), dense.col_rank_profile());
                 // lu agrees one-bit-per-byte with the dense twin.
-                for i in 0..m {
-                    for j in 0..n {
-                        assert_eq!(
-                            bits.lu().get(i, j),
-                            dense.lu().get(i, j).is_one(),
-                            "lu ({i},{j}) at width {width}"
-                        );
-                    }
-                }
+                assert_bits_eq(bits.lu(), dense.lu(), &format!("lu at width {width}"));
                 // Both permutations act identically.
                 let mut probe: Vec<usize> = (0..m).collect();
                 bits.p().apply(&mut probe);
@@ -719,6 +676,7 @@ mod byte_for_byte {
             }
         }
     }
+
     #[test]
     fn m4ri_and_plain_agree_byte_for_byte() {
         for (m, n, rank) in [
