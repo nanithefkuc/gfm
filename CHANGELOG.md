@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+## [2.2.2] - 2026-12-10
+
+### Changed
+
+- Pin `fgf = "=4.4.0"`. Consumers with a direct `fgf` dependency must match
+  that pin. [#49](https://github.com/nanithefkuc/gfm/issues/49).
+
 ## [2.2.1] - 2026-12-09
 
 ### Changed
