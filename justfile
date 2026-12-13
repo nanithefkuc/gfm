@@ -16,13 +16,30 @@ test *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
     source scripts/common.sh
+    has_nextest=0
+    command -v cargo-nextest >/dev/null 2>&1 && has_nextest=1
     if [[ "${1:-}" == "tiers" ]]; then
         shift
-        cargo test --all-features "$@"
-        for tier in ${TIERS}; do
-            echo "── SIMD_BACKEND=${tier}"
-            SIMD_BACKEND="${tier}" cargo test --all-features "$@"
-        done
+        if [[ $# -eq 0 ]] && [[ "${has_nextest}" == 1 ]]; then
+            cargo nextest run --all-features
+            for tier in ${TIERS}; do
+                echo "── SIMD_BACKEND=${tier}"
+                SIMD_BACKEND="${tier}" cargo nextest run --all-features
+            done
+            cargo test --doc --all-features
+        else
+            cargo test --all-features --lib --tests "$@"
+            for tier in ${TIERS}; do
+                echo "── SIMD_BACKEND=${tier}"
+                SIMD_BACKEND="${tier}" cargo test --all-features --lib --tests "$@"
+            done
+            if [[ "$*" != *"--test"* && "$*" != *"--lib"* ]]; then
+                cargo test --doc --all-features "$@"
+            fi
+        fi
+    elif [[ $# -eq 0 ]] && [[ "${has_nextest}" == 1 ]]; then
+        cargo nextest run --all-features
+        cargo test --doc --all-features
     else
         cargo test --all-features "$@"
     fi

@@ -7,7 +7,7 @@
 // Index arithmetic across several matrices at once; iterators would obscure it.
 #![allow(clippy::needless_range_loop)]
 
-mod common;
+use crate::common;
 
 use common::{Gf8B, Gf16, assert_panics_with, draw, noise};
 use fgf::{Elem, FieldBuffer, FieldElem};

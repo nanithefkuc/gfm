@@ -5,8 +5,7 @@
 //! with dense defining relations. Each field runs the same algebraic
 //! certificates against the naive oracles.
 
-mod common;
-mod oracles;
+use crate::oracles;
 
 use fgf::binary::{AES, Cantor, Normal};
 use fgf::extension::{Components, Extension, ExtensionSpec, Relation};

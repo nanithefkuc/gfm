@@ -11,7 +11,7 @@ ignore_args() {
 cover_runs() {
     export CARGO_PROFILE_TEST_OPT_LEVEL=0
     local run=(cargo llvm-cov nextest --no-report --no-tests=warn)
-    cargo llvm-cov clean --workspace
+    cargo llvm-cov clean --profraw-only
     "${run[@]}" --all-features
     for tier in ${TIERS}; do
         echo "── SIMD_BACKEND=${tier}"
@@ -43,8 +43,7 @@ case "${cmd}" in
     run)
         cover_runs
         mapfile -t ignore < <(ignore_args)
-        cargo llvm-cov report --summary-only "${ignore[@]}"
-        cargo llvm-cov report --fail-under-lines "${COV_MIN}" "${ignore[@]}"
+        cargo llvm-cov report --summary-only --fail-under-lines "${COV_MIN}" "${ignore[@]}"
         ;;
     html)
         cover_runs
@@ -137,8 +136,7 @@ case "${cmd}" in
             done
         done
         mapfile -t ignore < <(ignore_args)
-        cargo llvm-cov report --remap-path-prefix --summary-only "${ignore[@]}"
-        cargo llvm-cov report --remap-path-prefix --fail-under-lines "${COV_MIN}" "${ignore[@]}"
+        cargo llvm-cov report --remap-path-prefix --summary-only --fail-under-lines "${COV_MIN}" "${ignore[@]}"
         ;;
     *)
         printf 'coverage.sh: unknown command "%s"\n' "${cmd}" >&2

@@ -10,7 +10,7 @@
 // Index arithmetic across several matrices at once; iterators would obscure it.
 #![allow(clippy::needless_range_loop)]
 
-mod common;
+use crate::common;
 
 use common::Gf8B;
 use common::{draw, noise, rank_samples};

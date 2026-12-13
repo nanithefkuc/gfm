@@ -3,7 +3,7 @@
 //! exchange, row permutation with compaction, the capacity limits, and the
 //! malformed operand shapes that panic.
 
-mod common;
+use crate::common;
 
 use common::{draw, noise, sample_dims};
 use gfm::CapacityError;
