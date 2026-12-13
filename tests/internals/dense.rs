@@ -3,8 +3,7 @@
 //! validation, permutations, and the bounded compact matrix against the
 //! general decomposition.
 
-mod common;
-mod oracles;
+use crate::{common, oracles};
 
 use common::{FanPaar32, Gf8B, Gf16, Gf64};
 use common::{all_images, draw, noise, perm_from_image, sample_dims};

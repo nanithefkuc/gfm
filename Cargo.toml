@@ -63,43 +63,17 @@ name = "backend"
 required-features = ["internals"]
 
 [[test]]
-name = "bits"
+name = "integration"
+path = "tests/integration/main.rs"
+
+[[test]]
+name = "internals"
+path = "tests/internals/main.rs"
 required-features = ["internals"]
-
-[[test]]
-name = "bits_ple"
-required-features = ["internals"]
-
-[[test]]
-name = "dense"
-required-features = ["internals"]
-
-[[test]]
-name = "hybrid"
-required-features = ["internals"]
-
-[[test]]
-name = "incremental"
-
-[[test]]
-name = "prime"
-
-[[test]]
-name = "diagnostics"
-
-[[test]]
-name = "fields"
-
-[[test]]
-name = "noncanonical"
 
 [[test]]
 name = "parallel"
 required-features = ["parallel"]
-
-[[test]]
-name = "ple"
-required-features = ["internals"]
 
 [[test]]
 name = "zero_alloc"
@@ -125,6 +99,11 @@ required-features = ["parallel", "internals"]
 [profile.bench]
 lto = "thin"
 codegen-units = 1
+
+[profile.test]
+opt-level = 1
+lto = "off"
+debug = "line-tables-only"
 
 [package.metadata.docs.rs]
 # Stable docs cover the default surface plus the opt-in parallel and AVX-512

@@ -9,8 +9,7 @@
 // Index arithmetic across several matrices at once; iterators would obscure it.
 #![allow(clippy::needless_range_loop)]
 
-mod common;
-mod oracles;
+use crate::{common, oracles};
 
 use common::{FanPaar8, FanPaar16, FanPaar32, FanPaar64, Gf8B, Gf16, Gf32, Gf64};
 use common::{draw, noise, rank_samples};

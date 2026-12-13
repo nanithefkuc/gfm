@@ -6,8 +6,7 @@
 //! subtraction differ and elimination signs are observable. The binary-field
 //! suites cover the characteristic-two behavior of the same paths.
 
-mod common;
-mod oracles;
+use crate::{common, oracles};
 
 use common::draw;
 use fgf::extension::QuadMersenne31;

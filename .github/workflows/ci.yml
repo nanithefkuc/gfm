@@ -8,6 +8,10 @@ on:
     branches: [main, v2]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -58,6 +62,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: extractions/setup-just@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.148
       - uses: Swatinem/rust-cache@v2
       # The host run plus one full suite per tier in `scripts/common.sh`'s
       # `TIERS`. `SIMD_BACKEND` is downgrade-only, so a green run is routing
@@ -93,6 +100,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cov-1.99.1
+          workspaces: |
+            . -> target
+            . -> target/llvm-cov-target
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov@0.9.0,cargo-nextest@0.9.148
@@ -103,17 +116,38 @@ jobs:
           for flag in avx2 gfni vaes avx512f avx512bw avx512vl; do
             if grep -qw "$flag" /proc/cpuinfo; then echo "$flag: yes"; else echo "$flag: no"; fi
           done
-      - name: install Intel SDE
+      - name: probe native tier
+        id: probe
         if: matrix.shard != 'native'
         run: |
-          curl -sSfL --retry 5 --retry-all-errors "$SDE_URL" -o "$RUNNER_TEMP/sde.tar.xz"
-          echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/sde"
-          tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP/sde" --strip-components=1
+          if SIMD_BACKEND=${{ matrix.shard }} GFM_REQUIRE_TIER=${{ matrix.shard }} \
+            just test --locked --test backend -- --nocapture; then
+            echo "need_sde=false" >> "$GITHUB_OUTPUT"
+            echo "tier ${{ matrix.shard }} executes natively on this runner; skipping Intel SDE"
+          else
+            echo "need_sde=true" >> "$GITHUB_OUTPUT"
+            echo "tier ${{ matrix.shard }} requires Intel SDE emulation on this runner"
+          fi
+      - name: cache Intel SDE
+        if: matrix.shard != 'native' && steps.probe.outputs.need_sde == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sde
+          key: intel-sde-${{ env.SDE_SHA256 }}
+      - name: install Intel SDE
+        if: matrix.shard != 'native' && steps.probe.outputs.need_sde == 'true'
+        run: |
+          if [ ! -x "$RUNNER_TEMP/sde/sde64" ]; then
+            mkdir -p "$RUNNER_TEMP/sde"
+            curl -sSfL --retry 5 --retry-all-errors "$SDE_URL" -o "$RUNNER_TEMP/sde.tar.xz"
+            echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum -c -
+            tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP/sde" --strip-components=1
+            rm -f "$RUNNER_TEMP/sde.tar.xz"
+          fi
           echo "SDE_PATH=$RUNNER_TEMP/sde" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$GITHUB_WORKSPACE/.github/scripts/sde-runner.sh" >> "$GITHUB_ENV"
       - name: emulated tier executes
-        if: matrix.shard != 'native'
+        if: matrix.shard != 'native' && steps.probe.outputs.need_sde == 'true'
         run: >
           SIMD_BACKEND=${{ matrix.shard }} GFM_REQUIRE_TIER=${{ matrix.shard }}
           just test --locked --test backend -- --nocapture
@@ -140,6 +174,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cov-1.99.1
+          workspaces: |
+            . -> target/llvm-cov-target
+          save-if: false
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov@0.9.0,cargo-nextest@0.9.148
