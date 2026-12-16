@@ -4,7 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [Unreleased]
+
+### Changed
+
+- Relaxed dependency requirements in `Cargo.toml` from exact (`=`) pins to
+  three-component SemVer caret floors (`fgf`, `rayon`, and dev-dependency
+  `criterion`), and enforced single-copy ecosystem/SIMD runtime unification in
+  `just validate deps`.
+- Updated `scripts/api.sh` re-export dependency tracking to record compatibility
+  tracks (`compat_track`).
+
+### Added
+
+- Added `minimal-versions` (`-Z direct-minimal-versions`) and advisory
+  `release-preflight` CI jobs, `just release-preflight`
+  (`scripts/release-preflight.sh`), and the scheduled `weekly-compat`
+  fresh-resolution workflow.
 
 ## [2.2.3] - 2026-12-14
 

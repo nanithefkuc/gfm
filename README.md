@@ -34,21 +34,21 @@ Consumers own wire formats, shards, and recovery protocols.
 
 ## Installation
 
-The minimum supported Rust version is 1.93, edition 2024. Examples use the
-same `fgf` release as the library so field types match:
+The minimum supported Rust version is 1.93, edition 2024. Examples use
+compatible `fgf` releases so Cargo unifies one field type:
 
 ```toml
 [dependencies]
-gfm = "=2.2.3"
-fgf = "=4.5.0"
+gfm = "2.2.3"
+fgf = "4.5.0"
 ```
 
 For portable `no_std` execution, matrix storage still requires `alloc`:
 
 ```toml
 [dependencies]
-gfm = { version = "=2.2.3", default-features = false }
-fgf = { version = "=4.5.0", default-features = false }
+gfm = { version = "2.2.3", default-features = false }
+fgf = { version = "4.5.0", default-features = false }
 ```
 
 ## Quick start

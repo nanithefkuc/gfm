@@ -89,7 +89,7 @@ generate_api() {
     local metadata
     metadata=$(cargo metadata --format-version 1)
     while IFS= read -r dep; do
-        local versions
+        local versions compat_track
         versions=$(jq -r --arg name "${dep}" '
             .resolve.root as $root
             | (.resolve.nodes[] | select(.id == $root) | .deps[]
@@ -100,7 +100,8 @@ generate_api() {
                 "${dep}" "${versions:-none}" >&2
             exit 1
         }
-        printf 'dependency %s %s\n' "${dep}" "${versions}"
+        compat_track=$(awk -F. '{ if ($1+0 > 0) print $1; else if ($2+0 > 0) print $1 "." $2; else print $0 }' <<<"${versions}")
+        printf 'dependency %s %s\n' "${dep}" "${compat_track}"
     done < <(grep -h '^reexport ' "${out}"/inventory/*.txt | sed 's/^reexport [^=]*= //' | cut -d: -f1 | sort -u) >>"${out}/metadata.txt"
 
     if [[ "${API_PATHS_MODE}" == report ]]; then
