@@ -39,7 +39,7 @@ compatible `fgf` releases so Cargo unifies one field type:
 
 ```toml
 [dependencies]
-gfm = "2.2.3"
+gfm = "2.2.4"
 fgf = "4.5.0"
 ```
 
@@ -47,7 +47,7 @@ For portable `no_std` execution, matrix storage still requires `alloc`:
 
 ```toml
 [dependencies]
-gfm = { version = "2.2.3", default-features = false }
+gfm = { version = "2.2.4", default-features = false }
 fgf = { version = "4.5.0", default-features = false }
 ```
 

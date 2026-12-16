@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.2.4] - 2026-12-16
+
 ### Changed
 
 - Relaxed dependency requirements in `Cargo.toml` from exact (`=`) pins to
