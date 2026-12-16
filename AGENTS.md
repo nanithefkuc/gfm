@@ -24,6 +24,7 @@ run `just --list` for the exact recipe surface:
 - `just test [ARGS]` / `just test tiers` — host tests, or every tier in `v4x v3_gfni_crypto v3 v2 scalar`.
 - `just validate` / `just validate <check>` — full PR gate or single check (`lint`, `doc`, `deps`, `features`, `miri`, `coverage`, `api`, `msrv`, `cross`, `package`, `publish-dry`).
 - `just api-update` — regenerate the committed `api/` inventory (only inside an authorized API change).
+- `just release-preflight <X.Y.Z> [base]` — advisory audit of release-target Issues and open PRs (`U9`).
 - `just bench <mode> [ARGS]` — crate benchmarks (pin to `ETALE_CORE` under `etale-bench` per `B2`).
 
 Normal `cargo` commands are fine for fast inner-loop work.
@@ -87,7 +88,7 @@ Allocator/OOM failure is unclassified (abort or `Vec` capacity panic). All `E3` 
 - **Explicit pivot tests:** `fgf` defines `inv(0) == 0`; test pivots explicitly rather than inferring singularity from division.
 - **Storage layouts:** `Matrix<F>` has a 32-byte-aligned base, pitch divisible by 32, and zero padding. `BitMatrix` uses `fgf::ops::bits` LSB-first layout with pitch divisible by 64. Logical row swaps update the row map; `compact_rows` is explicit.
 - **Reusable state & naming:** Keep factorizations separate from mutable scratch (`SolveScratch`, `bits::PleScratch`). Follow `_into` (overwrite), `_assign` (in-place), `_add` (accumulate), `_with` (prepared state), and destination-first free functions.
-- **Dependencies & `no_std`:** Runtime deps are exact-pinned `fgf` and optional `rayon` (`parallel`). Always `no_std` + `alloc` (`extern crate alloc` unconditional); `alloc` forwards `fgf/alloc`; `simd` and `parallel` imply `std`.
+- **Dependencies & `no_std`:** Runtime deps use SemVer caret floors for `fgf` and optional `rayon` (`parallel`) (`U4`). Always `no_std` + `alloc` (`extern crate alloc` unconditional); `alloc` forwards `fgf/alloc`; `simd` and `parallel` imply `std`.
 
 ---
 

@@ -123,6 +123,10 @@ validate CHECK="all" *ARGS:
 api-update:
     @scripts/api.sh update
 
+# Advisory audit of open release-target Issues and PRs before cutting a release (U9).
+release-preflight VERSION BASE="":
+    @scripts/release-preflight.sh "{{VERSION}}" "{{BASE}}"
+
 # Run crate benchmarks or profiling (`just bench help` for modes; run under `etale-bench`).
 bench MODE="help" *ARGS:
     @scripts/bench.sh "{{MODE}}" {{ARGS}}

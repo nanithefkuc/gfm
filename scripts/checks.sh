@@ -49,6 +49,17 @@ case "${cmd}" in
             echo "${extra}" >&2
             exit 1
         fi
+        dups=$(cargo tree -e normal --all-features --duplicates) || {
+            echo "cargo tree --duplicates could not resolve --all-features" >&2
+            exit 1
+        }
+        dup_crates=$(echo "${dups}" | awk '/^[a-zA-Z0-9_]/ {print $1}' | sort -u)
+        bad_dups=$(comm -12 <(echo "${dup_crates}") <(printf '%s\n' ${ECOSYSTEM} archmage | sort -u))
+        if [[ -n "${bad_dups}" ]]; then
+            echo "duplicate ecosystem/SIMD runtime dependency versions detected (U4):" >&2
+            echo "${dups}" >&2
+            exit 1
+        fi
         echo "runtime dependency set is within the allowlist"
         ;;
     miri)
