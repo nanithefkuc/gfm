@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `gfm::bits::Ple::redecompose` for reusing bit-matrix factorization storage
+  and scratch buffers across both plain and striped M4RI decompositions.
+  [#67](https://github.com/nanithefkuc/gfm/issues/67).
+- `gfm::dense::Ple::redecompose_rect` for active rectangular submatrix
+  re-factorization within existing backing capacity, and
+  `gfm::dense::Ple::right_kernel_column_into` for zero-allocation single-column
+  kernel back-substitution.
+  [#68](https://github.com/nanithefkuc/gfm/issues/68).
 - `Matrix::gather_rows_into` and `Matrix::gather_rows_add` (`gfm::dense`) and
   `Solution::gather_rows_into` and `Solution::gather_rows_add` (`gfm::hybrid`)
   for summing selected rows through `fgf::ops::add_gather_offsets` with
@@ -22,6 +30,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Routed dense `Ple`, `gemm`, `trsm`, `solve_into`, and `inverse_into` through
+  centralized Level-3 `fgf::ops::mul_add_matrix*` tiles above
+  `BINARY_BLOCK_MIN_ORDER` for binary fields and across wide fields, added a
+  single-pass unblocked path for smaller and unit characteristic-2 matrices,
+  and rewrote dense `right_kernel_into` row-wise.
+  [#69](https://github.com/nanithefkuc/gfm/issues/69).
+- Added L1D column striping and active-suffix table/update bounds to bit-matrix
+  M4RI `Ple`, eliminated full-table zeroing and redundant narrow-pivot scans,
+  and rewrote bit-matrix `right_kernel_into` row-wise using `fgf::ops::bits`.
+  [#70](https://github.com/nanithefkuc/gfm/issues/70).
 - Replaced per-row `Vec` allocations in `Hybrid` with flat CSR `InputStore`
   storage, inline `SmallCols` / `SmallWords` working rows, incremental
   union-find / lazy-heap `Components` tie-breaking, and binary-first dense

@@ -6,10 +6,11 @@
 //! window on rank-deficient slabs, and therefore the same `lu`, `p`, `q`,
 //! and rank profiles. Only the inner loop differs: a bit is one bit, a pivot
 //! is always one, no coefficient exists, and the elimination of a column is
-//! a masked range XOR of the pivot row through [`fgf::ops::bits`] — no AXPY,
-//! no normalization, because the only nonzero element is one. Wide
-//! trailing updates combine slabs of pivot rows through Method of the Four
-//! Russians tables, which leave the result unchanged.
+//! a masked range XOR of the pivot row (inline for narrow panels, through
+//! [`fgf::ops::bits`] for bulk updates) — no AXPY, no normalization, because
+//! the only nonzero element is one. Wide trailing updates combine slabs of
+//! pivot rows through L1-striped, active-suffix Method of the Four Russians
+//! tables, which leave the result unchanged.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -22,20 +23,17 @@ use crate::dense::Perm;
 /// A slab of pivots forms one M4RI combination table, amortizing the
 /// trailing update over the slab.
 ///
-/// Tuned geometry: the width matches the plain update's one-byte selector
-/// window. The retained selection under "Retained algorithm selections" in
-/// `BENCHMARKS.md` holds it fixed for both bulk modes; no width sweep is
-/// recorded.
-const SLAB_WIDTH: usize = 8;
+/// Tunable geometry: matches the plain update's one-byte selector window.
+pub(crate) const SLAB_WIDTH: usize = 8;
 
 /// The order at which the bit decomposition switches the trailing update
 /// from the plain masked range XOR to the M4RI combination table.
 ///
-/// An algorithm crossover: the plain update reads its per-row selector in
-/// one masked byte-window load through `fgf::ops::bits::XorRange`. The
-/// retained threshold and its reproduction command are recorded under
-/// "Retained algorithm selections" in `BENCHMARKS.md`.
-const M4RI_CROSSOVER: usize = 192;
+/// Tunable algorithm crossover for paired native sweeps.
+pub(crate) const M4RI_CROSSOVER: usize = 192;
+
+/// Target L1D byte budget for one M4RI combination-table stripe.
+pub(crate) const M4RI_TABLE_BUDGET_BYTES: usize = 32 * 1024;
 
 /// A rank-revealing `P·A·Q = L·U` decomposition over GF(2).
 ///
@@ -51,19 +49,23 @@ pub struct Ple {
     col_profile: Vec<usize>,
 }
 
-/// Reusable workspace for [`Ple::decompose`].
+/// Reusable workspace for [`Ple::decompose`] and [`Ple::redecompose`].
 ///
-/// The table is grow-only. Reusing the scratch for repeated decompositions of
-/// the same geometry avoids rebuilding its allocation.
+/// Both buffers are grow-only. Reusing the scratch for repeated
+/// decompositions of the same or smaller geometry avoids allocating.
 pub struct PleScratch {
     table: Vec<u8>,
+    keys: Vec<u8>,
 }
 
 impl PleScratch {
     /// A fresh scratch.
     #[must_use]
     pub const fn new() -> Self {
-        Self { table: Vec::new() }
+        Self {
+            table: Vec::new(),
+            keys: Vec::new(),
+        }
     }
 }
 
@@ -77,7 +79,7 @@ impl fmt::Debug for PleScratch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PleScratch")
             .field("table_bytes", &self.table.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -109,6 +111,40 @@ impl Ple {
         Self::decompose_impl(a, SLAB_WIDTH, mode, scratch)
     }
 
+    /// Reuses this decomposition's storage for another matrix of the same
+    /// shape.
+    ///
+    /// Copies `matrix`'s rows into this decomposition's buffer and recomputes
+    /// the factorization, permutations, and rank profiles in place. This is
+    /// the allocation-free counterpart of repeated [`Ple::decompose`] calls
+    /// for fixed-geometry workloads; `scratch` is reused without allocating
+    /// once warmed for this geometry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `matrix.rows() != self.rows()` or
+    /// `matrix.cols() != self.cols()`. Checked before modifying `self`.
+    #[track_caller]
+    pub fn redecompose(&mut self, matrix: &BitMatrix, scratch: &mut PleScratch) {
+        let (rows, cols) = (self.rows(), self.cols());
+        assert_eq!(
+            (matrix.rows(), matrix.cols()),
+            (rows, cols),
+            "bits::Ple::redecompose: matrix is {}x{}, expected {rows}x{cols}",
+            matrix.rows(),
+            matrix.cols(),
+        );
+        for row in 0..rows {
+            self.lu.copy_row_from(row, matrix, row);
+        }
+        let mode = if rows.min(cols) >= M4RI_CROSSOVER {
+            BulkMode::M4ri
+        } else {
+            BulkMode::Plain
+        };
+        self.redecompose_impl(SLAB_WIDTH, mode, scratch);
+    }
+
     /// Decomposes with an explicit panel width. The result is independent of
     /// the width, byte for byte.
     #[must_use]
@@ -136,23 +172,37 @@ impl Ple {
     }
 
     fn decompose_impl(
-        mut mat: BitMatrix,
+        mat: BitMatrix,
         panel: usize,
         mode: BulkMode,
         scratch: &mut PleScratch,
     ) -> Self {
         let (rows, cols) = (mat.rows(), mat.cols());
-        let mut row_perm = Perm::identity(rows);
-        let mut col_perm = Perm::identity(cols);
+        let mut decomposition = Self {
+            lu: mat,
+            p: Perm::identity(rows),
+            q: Perm::identity(cols),
+            rank: 0,
+            row_profile: Vec::with_capacity(rows),
+            col_profile: Vec::with_capacity(cols),
+        };
+        decomposition.redecompose_impl(panel, mode, scratch);
+        decomposition
+    }
+
+    fn redecompose_impl(&mut self, panel: usize, mode: BulkMode, scratch: &mut PleScratch) {
+        let (rows, cols) = (self.lu.rows(), self.lu.cols());
+        self.p.reset_identity();
+        self.q.reset_identity();
         let limit = rows.min(cols);
         let mut frontier = 0; // pivot frontier
         let mut wstart = 0; // leftmost column position not known dead
         while frontier < limit && wstart < cols {
             let wend = (wstart + panel).min(cols);
             let pivots = factor_panel(
-                &mut mat,
-                &mut row_perm,
-                &mut col_perm,
+                &mut self.lu,
+                &mut self.p,
+                &mut self.q,
                 frontier,
                 wstart,
                 wend,
@@ -161,28 +211,24 @@ impl Ple {
                 // The whole window is permanently zero below the frontier.
                 wstart = wend;
             } else {
-                bulk_update(&mut mat, frontier, pivots, wend, mode, scratch);
+                bulk_update(&mut self.lu, frontier, pivots, wend, mode, scratch);
                 frontier += pivots;
                 wstart = frontier;
             }
         }
-        let rank = frontier;
-        let mut row_image: Vec<usize> = (0..rows).collect();
-        row_perm.apply(&mut row_image);
-        let mut row_profile: Vec<usize> = row_image[..rank].to_vec();
-        row_profile.sort_unstable();
-        let mut col_image: Vec<usize> = (0..cols).collect();
-        col_perm.apply(&mut col_image);
-        let mut col_profile: Vec<usize> = col_image[..rank].to_vec();
-        col_profile.sort_unstable();
-        Self {
-            lu: mat,
-            p: row_perm,
-            q: col_perm,
-            rank,
-            row_profile,
-            col_profile,
-        }
+        self.rank = frontier;
+
+        self.row_profile.clear();
+        self.row_profile.extend(0..rows);
+        self.p.apply(&mut self.row_profile);
+        self.row_profile.truncate(self.rank);
+        self.row_profile.sort_unstable();
+
+        self.col_profile.clear();
+        self.col_profile.extend(0..cols);
+        self.q.apply(&mut self.col_profile);
+        self.col_profile.truncate(self.rank);
+        self.col_profile.sort_unstable();
     }
 
     /// The rank found by the decomposition.
@@ -269,12 +315,41 @@ fn factor_panel(
         }
         // The pivot bit at `(piv, piv)` is one; it stays set and becomes the
         // stored `L` factor, because the XOR clears only columns past `piv`.
-        // The range is per-pivot but applied to many rows: prepare once.
-        let plan = bits::XorRange::new(cols, piv + 1, wend);
-        for row in (piv + 1)..rows {
-            if mat.get(row, piv) {
-                let (row_dst, row_src) = mat.two_live_rows(row, piv);
-                bits::xor_range_with(row_dst, &plan, row_src);
+        let from = piv + 1;
+        if from < wend {
+            let (b0, b1) = (from / 8, (wend - 1) / 8);
+            if b1 - b0 <= 1 {
+                // Narrow window (production `SLAB_WIDTH`): inline masked XOR
+                // over one or two bytes instead of constructing an `XorRange`.
+                let lo = from - b0 * 8;
+                let hi = wend - b0 * 8;
+                let mask = (u16::MAX << lo) & low_mask16(hi);
+                let src_row = mat.row(piv);
+                let s0 = src_row[b0] & (mask as u8);
+                let s1 = if b1 > b0 {
+                    src_row[b1] & ((mask >> 8) as u8)
+                } else {
+                    0
+                };
+                if s0 != 0 || s1 != 0 {
+                    for row in (piv + 1)..rows {
+                        if mat.get(row, piv) {
+                            let dst = mat.live_row_mut(row);
+                            dst[b0] ^= s0;
+                            if b1 > b0 {
+                                dst[b1] ^= s1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let plan = bits::XorRange::new(cols, from, wend);
+                for row in (piv + 1)..rows {
+                    if mat.get(row, piv) {
+                        let (row_dst, row_src) = mat.two_live_rows(row, piv);
+                        bits::xor_range_with(row_dst, &plan, row_src);
+                    }
+                }
             }
         }
         piv += 1;
@@ -287,13 +362,9 @@ fn factor_panel(
 /// or below `step`, and that column's first such row.
 ///
 /// The production panel width is eight bits — one to two bytes — so the
-/// column scan ORs the window's bytes of the candidate rows and takes the
-/// lowest set bit of the masked accumulator: `trailing_zeros` on the
-/// column bitmap, with a zero column costing no per-row scan. Wider
-/// windows (custom panel widths through `internals`) fall back to a
-/// word-wise accumulation. Either way this is control flow over gfm's own
-/// geometry, not arithmetic: the row XORs themselves are [`fgf::ops::bits`]
-/// kernels.
+/// narrow scan tracks the leftmost hit directly in a 16-bit mask and exits
+/// early on a hit in column `start`. Wider windows (custom panel widths
+/// through `internals`) fall back to a word-wise accumulation.
 fn locate_pivot(
     mat: &BitMatrix,
     step: usize,
@@ -329,9 +400,9 @@ fn locate_pivot(
     None
 }
 
-/// The two-byte window scan of [`locate_pivot`]: OR the window's bytes of
-/// every candidate row, mask to `[start, wend)`, and report the lowest
-/// set column.
+/// Single-pass two-byte window scan of [`locate_pivot`]: tracks the leftmost
+/// set column and its first row directly, returning immediately on a hit in
+/// column `start`.
 fn locate_pivot_narrow(
     mat: &BitMatrix,
     step: usize,
@@ -341,24 +412,35 @@ fn locate_pivot_narrow(
     b1: usize,
 ) -> Option<(usize, usize)> {
     let rows = mat.rows();
-    let (mut acc0, mut acc1) = (0u8, 0u8);
-    for row in step..rows {
-        let r = mat.row(row);
-        acc0 |= r[b0];
-        if b1 > b0 {
-            acc1 |= r[b1];
-        }
-    }
-    // The window as one little-endian 16-bit bitmap over bytes b0..=b1.
     let lo = start - b0 * 8;
     let hi = wend - b0 * 8; // at most 16: the window spans two bytes.
-    let mut acc = u16::from(acc0) | (u16::from(acc1) << 8);
-    acc &= (u16::MAX << lo) & low_mask16(hi);
-    if acc != 0 {
-        let col = b0 * 8 + acc.trailing_zeros() as usize;
-        return Some(first_set_in_column(mat, step, col));
+    let mask = (u16::MAX << lo) & low_mask16(hi);
+    let mut best_tz = 16usize;
+    let mut best_row = 0usize;
+    for row in step..rows {
+        let r = mat.row(row);
+        let word = if b1 > b0 {
+            u16::from(r[b0]) | (u16::from(r[b1]) << 8)
+        } else {
+            u16::from(r[b0])
+        };
+        let masked = word & mask;
+        if masked != 0 {
+            let tz = masked.trailing_zeros() as usize;
+            if tz < best_tz {
+                best_tz = tz;
+                best_row = row;
+                if tz == lo {
+                    return Some((best_row, start));
+                }
+            }
+        }
     }
-    None
+    if best_tz < 16 {
+        Some((best_row, b0 * 8 + best_tz))
+    } else {
+        None
+    }
 }
 
 /// The first row at or below `step` with a one in `col`. The column
@@ -396,9 +478,8 @@ fn mask_between(lo: usize, hi: usize) -> u64 {
 }
 
 /// The trailing update after a panel: the triangular solve of the pivot
-/// rows' right parts, then the rank-`s` update of the trailing submatrix.
-/// Both cover only columns at and past `wend`. Identical structure to
-/// [`crate::dense`]'s `bulk_update`.
+/// rows' right parts, then the rank-`pivots` update of the trailing
+/// submatrix. Both cover only active suffix bytes starting at `wend / 8`.
 fn bulk_update(
     mat: &mut BitMatrix,
     frontier: usize,
@@ -411,20 +492,32 @@ fn bulk_update(
     if wend >= cols {
         return;
     }
-    // One trailing range per panel, applied to every row it touches.
-    let plan = bits::XorRange::new(cols, wend, cols);
-    // U12 = L11⁻¹ · A12, in place on the pivot rows.
+    let byte_start = wend / 8;
+    let byte_end = mat.row_bytes();
+    let local_from = wend - byte_start * 8;
+    let local_to = cols - byte_start * 8;
+    let suffix_bits = (byte_end - byte_start) * 8;
+    let plan = bits::XorRange::new(suffix_bits, local_from, local_to);
+    // U12 = L11⁻¹ · A12, in place on the pivot rows' active suffix.
     for row in frontier..(frontier + pivots) {
         for src in frontier..row {
             if mat.get(row, src) {
                 let (row_dst, row_src) = mat.two_live_rows(row, src);
-                bits::xor_range_with(row_dst, &plan, row_src);
+                bits::xor_range_with(
+                    &mut row_dst[byte_start..byte_end],
+                    &plan,
+                    &row_src[byte_start..byte_end],
+                );
             }
         }
     }
     match mode {
-        BulkMode::Plain => update_trailing_plain(mat, frontier, pivots, &plan),
-        BulkMode::M4ri => update_trailing_m4ri(mat, frontier, pivots, &plan, scratch),
+        BulkMode::Plain => {
+            update_trailing_plain(mat, frontier, pivots, byte_start, byte_end, &plan);
+        }
+        BulkMode::M4ri => {
+            update_trailing_m4ri(mat, frontier, pivots, byte_start, byte_end, wend, scratch);
+        }
     }
 }
 
@@ -432,6 +525,8 @@ fn update_trailing_plain(
     mat: &mut BitMatrix,
     frontier: usize,
     pivots: usize,
+    byte_start: usize,
+    byte_end: usize,
     plan: &bits::XorRange,
 ) {
     let rows = mat.rows();
@@ -445,7 +540,11 @@ fn update_trailing_plain(
             while key != 0 {
                 let src = base + key.trailing_zeros() as usize;
                 let (row_dst, row_src) = mat.two_live_rows(row, src);
-                bits::xor_range_with(row_dst, plan, row_src);
+                bits::xor_range_with(
+                    &mut row_dst[byte_start..byte_end],
+                    plan,
+                    &row_src[byte_start..byte_end],
+                );
                 key &= key - 1;
             }
             base += width;
@@ -453,42 +552,90 @@ fn update_trailing_plain(
     }
 }
 
-/// Builds all pivot-row combinations in Gray-code order, then performs one
-/// table-row XOR for each trailing row. The table key is the stored `L21`
-/// factor bitset, so this is byte-for-byte the same update as the plain twin.
+/// Builds active-suffix pivot-row combination tables in Gray-code order over
+/// L1D-sized column stripes, then performs one table-row XOR per trailing
+/// row per stripe. Only entry `0` is zeroed before Gray-code filling.
 fn update_trailing_m4ri(
     mat: &mut BitMatrix,
     frontier: usize,
     pivots: usize,
-    plan: &bits::XorRange,
+    byte_start: usize,
+    byte_end: usize,
+    wend: usize,
     scratch: &mut PleScratch,
 ) {
     let rows = mat.rows();
-    let live_bytes = mat.row_bytes();
-    let entries = 1usize << pivots;
-    scratch.table.resize(entries * live_bytes, 0);
-    scratch.table.fill(0);
-    let mut previous_gray = 0usize;
-    for ordinal in 1..entries {
-        let gray = ordinal ^ (ordinal >> 1);
-        let changed = (gray ^ previous_gray).trailing_zeros() as usize;
-        scratch.table.copy_within(
-            previous_gray * live_bytes..(previous_gray + 1) * live_bytes,
-            gray * live_bytes,
-        );
-        let pivot = mat.row(frontier + changed);
-        bits::xor_range_with(
-            &mut scratch.table[gray * live_bytes..(gray + 1) * live_bytes],
-            plan,
-            pivot,
-        );
-        previous_gray = gray;
+    let cols = mat.cols();
+    let trailing_start = frontier + pivots;
+    let trailing_rows = rows - trailing_start;
+    if trailing_rows == 0 {
+        return;
     }
-    for row in (frontier + pivots)..rows {
-        let key = mat.row_selector(row, frontier, pivots) as usize;
-        if key != 0 {
-            let table_row = &scratch.table[key * live_bytes..(key + 1) * live_bytes];
-            bits::xor_range_with(mat.live_row_mut(row), plan, table_row);
+    let suffix_bytes = byte_end - byte_start;
+    let entries = 1usize << pivots;
+    let raw_stripe = (M4RI_TABLE_BUDGET_BYTES / entries).max(64);
+    let max_stripe = (raw_stripe / 64) * 64;
+    let multi_stripe = suffix_bytes > max_stripe;
+
+    if multi_stripe {
+        scratch.keys.resize(trailing_rows, 0);
+        for (i, slot) in scratch.keys[..trailing_rows].iter_mut().enumerate() {
+            *slot = mat.row_selector(trailing_start + i, frontier, pivots) as u8;
         }
+    }
+
+    let mut stripe_start = byte_start;
+    while stripe_start < byte_end {
+        let stripe_end = (stripe_start + max_stripe).min(byte_end);
+        let stripe_len = stripe_end - stripe_start;
+        let local_from = if stripe_start == byte_start {
+            wend - stripe_start * 8
+        } else {
+            0
+        };
+        let local_to = (stripe_end * 8).min(cols) - stripe_start * 8;
+        let full_stripe = local_from == 0 && local_to == stripe_len * 8;
+        let stripe_plan = bits::XorRange::new(stripe_len * 8, local_from, local_to);
+
+        scratch.table.resize(entries * stripe_len, 0);
+        // Only entry 0 is read before being overwritten in Gray-code order.
+        scratch.table[..stripe_len].fill(0);
+
+        let mut previous_gray = 0usize;
+        for ordinal in 1..entries {
+            let gray = ordinal ^ (ordinal >> 1);
+            let changed = (gray ^ previous_gray).trailing_zeros() as usize;
+            scratch.table.copy_within(
+                previous_gray * stripe_len..(previous_gray + 1) * stripe_len,
+                gray * stripe_len,
+            );
+            let pivot_slice = &mat.row(frontier + changed)[stripe_start..stripe_end];
+            let entry_dst = &mut scratch.table[gray * stripe_len..(gray + 1) * stripe_len];
+            if full_stripe {
+                bits::xor_assign(entry_dst, pivot_slice);
+            } else {
+                bits::xor_range_with(entry_dst, &stripe_plan, pivot_slice);
+            }
+            previous_gray = gray;
+        }
+
+        for i in 0..trailing_rows {
+            let row = trailing_start + i;
+            let key = if multi_stripe {
+                scratch.keys[i] as usize
+            } else {
+                mat.row_selector(row, frontier, pivots) as usize
+            };
+            if key != 0 {
+                let table_row = &scratch.table[key * stripe_len..(key + 1) * stripe_len];
+                let dst = &mut mat.live_row_mut(row)[stripe_start..stripe_end];
+                if full_stripe {
+                    bits::xor_assign(dst, table_row);
+                } else {
+                    bits::xor_range_with(dst, &stripe_plan, table_row);
+                }
+            }
+        }
+        stripe_start = stripe_end;
     }
 }

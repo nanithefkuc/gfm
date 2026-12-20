@@ -11,7 +11,7 @@
 //!   triangle, check the tail for consistency, back-substitute, permute;
 //! - an inverse is the same pipeline applied to the identity;
 //! - the kernel basis lives at the free column positions of the permuted
-//!   system, back-substituted through `U`, then un-permuted.
+//!   system, back-substituted row-wise through `U`, then un-permuted.
 //!
 //! The substitutions add the negated elimination factors, so every result
 //! holds over any `fgf` field; in characteristic two negation is the
@@ -19,25 +19,34 @@
 
 use fgf::{Elem, FieldBuffer, FieldElem, ops};
 
+use crate::dense::gemm::{MatrixWork, add_self_unit, sub_mul_self_with};
+use crate::dense::trsm::{
+    TRSM_BLOCK, solve_lower_unit_base, solve_lower_unit_range_stack, solve_lower_unit_range_with,
+    solve_upper_base, solve_upper_range_stack, solve_upper_range_with,
+};
 use crate::dense::{Matrix, Ple};
 use crate::{InconsistentError, SingularError};
 
 /// Reusable workspace for [`Ple::solve_into`].
 ///
-/// Holds the eliminated right-hand side (`m × s`). Grow-only: solving
-/// repeatedly with the same shape allocates nothing.
+/// Holds the eliminated right-hand side (`m × s`) and Level-3 tile scratch.
+/// Grow-only: solving repeatedly with the same shape allocates nothing.
 pub struct SolveScratch<F: FieldBuffer> {
     ws: Option<Matrix<F>>,
+    work: MatrixWork<F>,
 }
 
 impl<F: FieldBuffer> SolveScratch<F> {
     /// An empty scratch.
     #[must_use]
     pub const fn new() -> Self {
-        Self { ws: None }
+        Self {
+            ws: None,
+            work: MatrixWork::new(),
+        }
     }
 
-    fn ensure(&mut self, rows: usize, cols: usize) -> &mut Matrix<F> {
+    fn ensure(&mut self, rows: usize, cols: usize) -> (&mut Matrix<F>, &mut MatrixWork<F>) {
         let needs_new = match &self.ws {
             Some(ws) => ws.rows() != rows || ws.cols() != cols,
             None => true,
@@ -48,7 +57,13 @@ impl<F: FieldBuffer> SolveScratch<F> {
                     .unwrap_or_else(|_| unreachable!("shape comes from an existing matrix")),
             );
         }
-        self.ws.as_mut().unwrap_or_else(|| unreachable!())
+        if rows > TRSM_BLOCK {
+            self.work.prealloc();
+        }
+        (
+            self.ws.as_mut().unwrap_or_else(|| unreachable!()),
+            &mut self.work,
+        )
     }
 }
 
@@ -109,30 +124,37 @@ impl<F: FieldBuffer> Ple<F> {
     /// Panics unless `out` is `m × n`.
     #[track_caller]
     pub fn rref_into(&self, out: &mut Matrix<F>) {
+        let (rows, cols, rank) = (self.rows(), self.cols(), self.rank());
         assert_eq!(
             (out.rows(), out.cols()),
-            (self.rows(), self.cols()),
-            "Ple::rref_into: output is {}x{}, expected {}x{}",
+            (rows, cols),
+            "Ple::rref_into: output is {}x{}, expected {rows}x{cols}",
             out.rows(),
             out.cols(),
-            self.rows(),
-            self.cols()
         );
-        let (rows, rank) = (self.rows(), self.rank());
         for row in 0..rows {
             out.row_mut(row).fill(0);
         }
         let lu = self.lu_matrix();
+        let live_bytes = cols * F::BYTES;
         for piv in 0..rank {
             // Copy the U echelon row; the stored L multipliers below the
             // diagonal (permuted columns `0..piv`) are not part of the
             // echelon form and must not enter the back-substitution.
-            out.row_mut(piv).copy_from_slice(lu.row(piv));
+            out.row_mut(piv).copy_from_slice(&lu.row(piv)[..live_bytes]);
             out.row_mut(piv)[..piv * F::BYTES].fill(0);
         }
-        // Undo the column permutation so the reduction runs in the original
-        // column order; RREF(E·Q⁻¹) is not RREF(E)·Q⁻¹.
-        out.apply_col_perm_inv(self.q_perm());
+        // Undo the column permutation on the active prefix so the reduction
+        // runs in the original column order; RREF(E·Q⁻¹) is not RREF(E)·Q⁻¹.
+        if cols == self.q_perm().len() {
+            out.apply_col_perm_inv(self.q_perm());
+        } else {
+            for (i, &j) in self.q_perm().swaps()[..cols].iter().enumerate().rev() {
+                if i != j {
+                    out.swap_cols(i, j);
+                }
+            }
+        }
         for piv in (0..rank).rev() {
             let pivot_col = self.q_perm().image_at(piv);
             let pivot_val = out.get(piv, pivot_col);
@@ -158,45 +180,106 @@ impl<F: FieldBuffer> Ple<F> {
     /// and zeros at every other free position. This is the documented basis
     /// convention; the GF(2) domain produces the same one.
     ///
+    /// Back-substitution runs row-wise across all kernel columns at once
+    /// through `fgf::ops` row kernels.
+    ///
     /// # Panics
     ///
     /// Panics unless `out` is `n × (n - rank)`.
     #[track_caller]
     pub fn right_kernel_into(&self, out: &mut Matrix<F>) {
         let (cols, rank) = (self.cols(), self.rank());
+        let nullity = cols - rank;
         assert_eq!(
             (out.rows(), out.cols()),
-            (cols, cols - rank),
-            "Ple::right_kernel_into: output is {}x{}, expected {}x{}",
+            (cols, nullity),
+            "Ple::right_kernel_into: output is {}x{}, expected {cols}x{nullity}",
             out.rows(),
             out.cols(),
-            cols,
-            cols - rank
         );
-        let lu = self.lu_matrix();
         for row in 0..cols {
             out.row_mut(row).fill(0);
         }
-        for col in 0..(cols - rank) {
-            let free = rank + col;
-            // Work down the permuted positions, writing column `col`.
-            for piv in (0..rank).rev() {
-                let mut acc = lu.get(piv, free);
-                for term in (piv + 1)..rank {
-                    let already = out.get(term, col);
-                    if already.is_zero() {
-                        continue;
-                    }
-                    acc = acc.add(lu.get(piv, term).mul(already));
-                }
-                let pivot = lu.get(piv, piv);
-                out.set(piv, col, acc.neg().mul(pivot.inv()));
-            }
-            out.set(free, col, Elem::<F>::ONE);
+        if nullity == 0 {
+            return;
         }
-        // x = Q·z: un-permute the solution entries, one row permutation for
-        // the whole basis matrix.
-        out.apply_row_perm_inv(self.q_perm());
+        for col in 0..nullity {
+            out.set(rank + col, col, Elem::<F>::ONE);
+        }
+        let lu = self.lu_matrix();
+        let free_start = rank * F::BYTES;
+        let free_end = cols * F::BYTES;
+        for piv in (0..rank).rev() {
+            out.row_mut(piv)
+                .copy_from_slice(&lu.row(piv)[free_start..free_end]);
+            for term in (piv + 1)..rank {
+                let factor = lu.get(piv, term);
+                if factor.is_zero() {
+                    continue;
+                }
+                let (row_dst, row_src) = out.two_live_rows(piv, term);
+                crate::row_ops::mul_add::<F>(row_dst, factor, row_src);
+            }
+            let scale = lu.get(piv, piv).inv().neg();
+            if !scale.is_one() {
+                ops::mul_assign::<F>(out.row_mut(piv), scale);
+            }
+        }
+        // x = Q·z: un-permute the active solution entries across all columns.
+        for (i, &j) in self.q_perm().swaps()[..cols].iter().enumerate().rev() {
+            if i != j {
+                out.swap_rows(i, j);
+            }
+        }
+    }
+
+    /// Computes one basis vector of the right kernel `A·x = 0`, writing its
+    /// `cols()` entries into `out` without materializing the full kernel
+    /// matrix.
+    ///
+    /// The returned vector equals column `free_index` of
+    /// [`Ple::right_kernel_into`]: it corresponds to the `(rank + free_index)`-th
+    /// column of the permuted system, with a one at that column's original
+    /// index and zeros at every other free position. Performs zero heap
+    /// allocations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `free_index >= cols() - rank()` or if `out.len() != cols()`.
+    /// Both checks run before writing any element of `out`.
+    #[track_caller]
+    pub fn right_kernel_column_into(&self, free_index: usize, out: &mut [Elem<F>]) {
+        let (cols, rank) = (self.cols(), self.rank());
+        let nullity = cols - rank;
+        assert!(
+            free_index < nullity,
+            "Ple::right_kernel_column_into: free index {free_index} out of bounds for nullity {nullity}"
+        );
+        assert_eq!(
+            out.len(),
+            cols,
+            "Ple::right_kernel_column_into: output length {} does not match {cols} columns",
+            out.len()
+        );
+        out.fill(Elem::<F>::ZERO);
+        let lu = self.lu_matrix();
+        let free = rank + free_index;
+        for piv in (0..rank).rev() {
+            let mut acc = lu.get(piv, free);
+            for (term, &already) in out.iter().enumerate().take(rank).skip(piv + 1) {
+                if already.is_zero() {
+                    continue;
+                }
+                acc = acc.add(lu.get(piv, term).mul(already));
+            }
+            let pivot = lu.get(piv, piv);
+            out[piv] = acc.neg().mul(pivot.inv());
+        }
+        out[free] = Elem::<F>::ONE;
+        // x = Q·z: un-permute the active solution entries.
+        for (i, &j) in self.q_perm().swaps()[..cols].iter().enumerate().rev() {
+            out.swap(i, j);
+        }
     }
 
     /// Solves `A·x = b` for `b` (`m × s`), writing `x` (`n × s`).
@@ -243,21 +326,28 @@ impl<F: FieldBuffer> Ple<F> {
         );
         let nrhs = rhs.cols();
         let lu = self.lu_matrix();
-        let ws = scratch.ensure(rows, nrhs);
+        let (ws, work) = scratch.ensure(rows, nrhs);
         for row in 0..rows {
             ws.row_mut(row).copy_from_slice(rhs.row(row));
         }
-        ws.apply_row_perm(self.p_perm());
+        for (i, &j) in self.p_perm().swaps()[..rows].iter().enumerate() {
+            if i != j {
+                ws.swap_rows(i, j);
+            }
+        }
         // Forward substitution through the unit triangle L: b̂ = L⁻¹(P·b).
-        for row in 0..rows {
-            let top = row.min(rank);
-            for src in 0..top {
-                let factor = lu.get(row, src);
-                if factor.is_zero() {
-                    continue;
-                }
-                let (row_dst, row_src) = ws.two_live_rows(row, src);
-                crate::row_ops::mul_add::<F>(row_dst, factor.neg(), row_src);
+        if self.is_unit_char2() {
+            solve_lower_unit_base(ws, lu, 0, rank);
+            if rank < rows {
+                let col_bytes = 0..(nrhs * F::BYTES);
+                add_self_unit(ws, rank..rows, lu, 0..rank, col_bytes);
+            }
+        } else {
+            solve_lower_unit_range_with(ws, lu, 0, rank, work);
+            // Eliminate the dependent tail rows against b̂[0..rank].
+            if rank < rows {
+                let col_bytes = 0..(nrhs * F::BYTES);
+                sub_mul_self_with(ws, rank..rows, lu, 0..rank, col_bytes, work);
             }
         }
         // Consistency: the eliminated tail rows must vanish on the right too.
@@ -269,25 +359,22 @@ impl<F: FieldBuffer> Ple<F> {
             }
         }
         // Back substitution through U into the permuted solution order.
-        for row in 0..cols {
+        for row in rank..cols {
             out.row_mut(row).fill(0);
         }
-        for piv in (0..rank).rev() {
+        for piv in 0..rank {
             out.row_mut(piv).copy_from_slice(ws.row(piv));
-            for term in (piv + 1)..rank {
-                let factor = lu.get(piv, term);
-                if factor.is_zero() {
-                    continue;
-                }
-                let (row_dst, row_src) = out.two_live_rows(piv, term);
-                crate::row_ops::mul_add::<F>(row_dst, factor.neg(), row_src);
-            }
-            let pivot = lu.get(piv, piv);
-            if !pivot.is_one() {
-                ops::mul_assign::<F>(out.row_mut(piv), pivot.inv());
+        }
+        if self.is_unit_char2() {
+            solve_upper_base(out, lu, 0, rank);
+        } else {
+            solve_upper_range_with(out, lu, 0, rank, work);
+        }
+        for (i, &j) in self.q_perm().swaps()[..cols].iter().enumerate().rev() {
+            if i != j {
+                out.swap_rows(i, j);
             }
         }
-        out.apply_row_perm_inv(self.q_perm());
         Ok(())
     }
 
@@ -328,32 +415,23 @@ impl<F: FieldBuffer> Ple<F> {
             out.row_mut(row).fill(0);
             out.set(row, row, Elem::<F>::ONE);
         }
-        out.apply_row_perm(self.p_perm());
-        for row in 0..order {
-            for src in 0..row {
-                let factor = lu.get(row, src);
-                if factor.is_zero() {
-                    continue;
-                }
-                let (row_dst, row_src) = out.two_live_rows(row, src);
-                crate::row_ops::mul_add::<F>(row_dst, factor.neg(), row_src);
+        for (i, &j) in self.p_perm().swaps()[..order].iter().enumerate() {
+            if i != j {
+                out.swap_rows(i, j);
             }
         }
-        for piv in (0..order).rev() {
-            for term in (piv + 1)..order {
-                let factor = lu.get(piv, term);
-                if factor.is_zero() {
-                    continue;
-                }
-                let (row_dst, row_src) = out.two_live_rows(piv, term);
-                crate::row_ops::mul_add::<F>(row_dst, factor.neg(), row_src);
-            }
-            let pivot = lu.get(piv, piv);
-            if !pivot.is_one() {
-                ops::mul_assign::<F>(out.row_mut(piv), pivot.inv());
+        if self.is_unit_char2() {
+            solve_lower_unit_base(out, lu, 0, order);
+            solve_upper_base(out, lu, 0, order);
+        } else {
+            solve_lower_unit_range_stack(out, lu, 0, order);
+            solve_upper_range_stack(out, lu, 0, order);
+        }
+        for (i, &j) in self.q_perm().swaps()[..order].iter().enumerate().rev() {
+            if i != j {
+                out.swap_rows(i, j);
             }
         }
-        out.apply_row_perm_inv(self.q_perm());
         Ok(())
     }
 }

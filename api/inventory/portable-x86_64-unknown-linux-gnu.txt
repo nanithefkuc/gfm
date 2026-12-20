@@ -40,6 +40,7 @@ pub fn gfm::bits::Ple::decompose(gfm::bits::BitMatrix, &mut gfm::bits::PleScratc
 pub fn gfm::bits::Ple::into_matrix(self) -> gfm::bits::BitMatrix
 pub fn gfm::bits::Ple::pivot_rows(&self) -> &[usize]
 pub const fn gfm::bits::Ple::rank(&self) -> usize
+pub fn gfm::bits::Ple::redecompose(&mut self, &gfm::bits::BitMatrix, &mut gfm::bits::PleScratch)
 pub const fn gfm::bits::Ple::rows(&self) -> usize
 impl gfm::bits::Ple
 pub fn gfm::bits::Ple::det(&self) -> bool
@@ -158,24 +159,26 @@ pub fn gfm::dense::Ple<F>::into_matrix(self) -> gfm::dense::Matrix<F>
 pub fn gfm::dense::Ple<F>::pivot_rows(&self) -> &[usize]
 pub const fn gfm::dense::Ple<F>::rank(&self) -> usize
 pub fn gfm::dense::Ple<F>::redecompose(&mut self, impl core::ops::function::FnOnce(&mut gfm::dense::ViewMut<'_, F>))
+pub fn gfm::dense::Ple<F>::redecompose_rect(&mut self, &gfm::dense::Matrix<F>, usize, usize)
 pub const fn gfm::dense::Ple<F>::rows(&self) -> usize
 impl<F: fgf::field::FieldBuffer> gfm::dense::Ple<F>
 pub fn gfm::dense::Ple<F>::det(&self) -> fgf::field::Elem<F>
 pub fn gfm::dense::Ple<F>::inverse_into(&self, &mut gfm::dense::Matrix<F>) -> core::result::Result<(), gfm::SingularError>
+pub fn gfm::dense::Ple<F>::right_kernel_column_into(&self, usize, &mut [fgf::field::Elem<F>])
 pub fn gfm::dense::Ple<F>::right_kernel_into(&self, &mut gfm::dense::Matrix<F>)
 pub fn gfm::dense::Ple<F>::rref_into(&self, &mut gfm::dense::Matrix<F>)
 pub fn gfm::dense::Ple<F>::solve_into(&self, &gfm::dense::Matrix<F>, &mut gfm::dense::Matrix<F>, &mut gfm::dense::SolveScratch<F>) -> core::result::Result<(), gfm::InconsistentError>
-impl<F: core::clone::Clone + fgf::field::FieldBuffer> core::clone::Clone for gfm::dense::Ple<F>
+impl<F: fgf::field::FieldBuffer> core::clone::Clone for gfm::dense::Ple<F>
 pub fn gfm::dense::Ple<F>::clone(&self) -> Self
 impl<F: fgf::field::FieldBuffer> core::fmt::Debug for gfm::dense::Ple<F>
 pub fn gfm::dense::Ple<F>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<F> core::marker::Freeze for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::marker::Freeze
-impl<F> core::marker::Send for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::marker::Send
-impl<F> core::marker::Sync for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::marker::Sync
-impl<F> core::marker::Unpin for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::marker::Unpin
-impl<F> core::marker::UnsafeUnpin for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::marker::UnsafeUnpin
-impl<F> core::panic::unwind_safe::RefUnwindSafe for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::panic::unwind_safe::RefUnwindSafe
-impl<F> core::panic::unwind_safe::UnwindSafe for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::panic::unwind_safe::UnwindSafe
+impl<F> core::marker::Freeze for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::marker::Freeze, MatrixWork<F>: core::marker::Freeze
+impl<F> core::marker::Send for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::marker::Send, MatrixWork<F>: core::marker::Send
+impl<F> core::marker::Sync for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::marker::Sync, MatrixWork<F>: core::marker::Sync
+impl<F> core::marker::Unpin for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::marker::Unpin, MatrixWork<F>: core::marker::Unpin
+impl<F> core::marker::UnsafeUnpin for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::marker::UnsafeUnpin, MatrixWork<F>: core::marker::UnsafeUnpin
+impl<F> core::panic::unwind_safe::RefUnwindSafe for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::panic::unwind_safe::RefUnwindSafe, MatrixWork<F>: core::panic::unwind_safe::RefUnwindSafe
+impl<F> core::panic::unwind_safe::UnwindSafe for gfm::dense::Ple<F> where gfm::dense::Matrix<F>: core::panic::unwind_safe::UnwindSafe, MatrixWork<F>: core::panic::unwind_safe::UnwindSafe
 pub struct gfm::dense::SmallMatrix<F: fgf::field::FieldBuffer, const K: usize>
 impl<F: fgf::field::FieldBuffer, const K: usize> gfm::dense::SmallMatrix<F, K>
 pub fn gfm::dense::SmallMatrix<F, K>::from_matrix(&gfm::dense::Matrix<F>) -> Self
@@ -204,13 +207,13 @@ impl<F: fgf::field::FieldBuffer> core::default::Default for gfm::dense::SolveScr
 pub fn gfm::dense::SolveScratch<F>::default() -> Self
 impl<F: fgf::field::FieldBuffer> core::fmt::Debug for gfm::dense::SolveScratch<F>
 pub fn gfm::dense::SolveScratch<F>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<F> core::marker::Freeze for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::marker::Freeze
-impl<F> core::marker::Send for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::marker::Send
-impl<F> core::marker::Sync for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::marker::Sync
-impl<F> core::marker::Unpin for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::marker::Unpin
-impl<F> core::marker::UnsafeUnpin for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::marker::UnsafeUnpin
-impl<F> core::panic::unwind_safe::RefUnwindSafe for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::panic::unwind_safe::RefUnwindSafe
-impl<F> core::panic::unwind_safe::UnwindSafe for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::panic::unwind_safe::UnwindSafe
+impl<F> core::marker::Freeze for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::marker::Freeze, MatrixWork<F>: core::marker::Freeze
+impl<F> core::marker::Send for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::marker::Send, MatrixWork<F>: core::marker::Send
+impl<F> core::marker::Sync for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::marker::Sync, MatrixWork<F>: core::marker::Sync
+impl<F> core::marker::Unpin for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::marker::Unpin, MatrixWork<F>: core::marker::Unpin
+impl<F> core::marker::UnsafeUnpin for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::marker::UnsafeUnpin, MatrixWork<F>: core::marker::UnsafeUnpin
+impl<F> core::panic::unwind_safe::RefUnwindSafe for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::panic::unwind_safe::RefUnwindSafe, MatrixWork<F>: core::panic::unwind_safe::RefUnwindSafe
+impl<F> core::panic::unwind_safe::UnwindSafe for gfm::dense::SolveScratch<F> where core::option::Option<gfm::dense::Matrix<F>>: core::panic::unwind_safe::UnwindSafe, MatrixWork<F>: core::panic::unwind_safe::UnwindSafe
 pub struct gfm::dense::ViewMut<'a, F: fgf::field::FieldBuffer>
 impl<F: fgf::field::FieldBuffer> gfm::dense::ViewMut<'_, F>
 pub const fn gfm::dense::ViewMut<'_, F>::cols(&self) -> usize
