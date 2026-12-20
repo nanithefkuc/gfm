@@ -1,7 +1,7 @@
 //! Internal contiguous field row updates, split across Rayon workers when
 //! the `parallel` feature is on.
 
-use fgf::{Elem, FieldBuffer, ops};
+use fgf::{Elem, FieldBuffer, FieldElem, ops};
 
 /// Minimum contiguous update assigned to Rayon.
 ///
@@ -84,4 +84,20 @@ fn mul_add_parallel_named<F: FieldBuffer>(
 #[inline]
 pub(crate) fn mul_add<F: FieldBuffer>(dst: &mut [u8], factor: Elem<F>, src: &[u8]) {
     ops::mul_add::<F>(dst, factor, src);
+}
+
+/// Accumulates `-factor * src` into `dst`, routing unit negated factors on
+/// serial-sized slices directly through [`ops::add_assign`].
+#[inline]
+pub(crate) fn sub_mul_add<F: FieldBuffer>(dst: &mut [u8], factor: Elem<F>, src: &[u8]) {
+    let neg = factor.neg();
+    #[cfg(feature = "parallel")]
+    let use_add = neg.is_one() && dst.len() < PAR_MIN_BYTES;
+    #[cfg(not(feature = "parallel"))]
+    let use_add = neg.is_one();
+    if use_add {
+        ops::add_assign::<F>(dst, src);
+    } else {
+        mul_add::<F>(dst, neg, src);
+    }
 }

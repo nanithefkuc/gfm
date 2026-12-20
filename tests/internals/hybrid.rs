@@ -15,7 +15,7 @@ use common::{Gf8B, Gf8D, Gf16, draw};
 use fgf::{Elem, FieldBuffer, FieldElem};
 use gfm::InconsistentError;
 use gfm::dense::{Matrix, Ple, SolveScratch};
-use gfm::hybrid::{Hybrid, SparseEquation, SparseEquationSource};
+use gfm::hybrid::{Hybrid, HybridPlan, HybridPlanScratch, SparseEquation, SparseEquationSource};
 use gfm::internals::HybridInternals;
 
 type Equation<F> = (Vec<u32>, Vec<Elem<F>>, Vec<u8>);
@@ -1713,5 +1713,839 @@ fn dense_band_matches_ple_across_presentations() {
         check_dense_band::<common::Residue8>(n, 8, s, "residue8");
         check_dense_band::<common::NormalGf8>(n, 8, s, "normal8");
         check_dense_band::<common::Gf4Poly13>(n, 8, s, "gf4");
+    }
+}
+
+#[test]
+fn reserve_preallocates_without_changing_answers() {
+    let (n, sym) = (32usize, 4usize);
+    let x = random_solution::<Gf8B>(n, sym, 0x7E5E);
+    let (sys, initial, _) = dense_band_system(n, 6, 0x7E5E_0001);
+
+    let mut reserved = Hybrid::<Gf8B>::with_initial_inactive(n, sys.sym_len(), &initial);
+    reserved.reserve(sys.rows.len());
+    let defer_from = sys.rows.len() - 6;
+    for (i, (support, coeffs, rhs)) in sys.rows.iter().enumerate() {
+        if i >= defer_from {
+            reserved.push_deferred_field_row(support, coeffs, rhs);
+        } else if coeffs.iter().all(|c| c.is_one()) {
+            reserved.push_binary_row(support, rhs);
+        } else {
+            reserved.push_field_row(support, coeffs, rhs);
+        }
+    }
+    let solved = reserved.solve().unwrap();
+    assert_solution_matches_ple(&sys, &Ok(solved), None);
+
+    // Reserve on an already-analyzed solver keeps cached analysis intact.
+    let mut simple = Hybrid::<Gf8B>::new(n, sym);
+    simple.reserve(n);
+    for c in 0..n {
+        simple.push_binary_row(&[c as u32], &payload(&[c as u32], &[E::ONE], &x, sym));
+    }
+    let mut values = Matrix::<Gf8B>::zeros(n, sym).unwrap();
+    let mut det = vec![false; n];
+    simple.solve_into(&mut values, &mut det).unwrap();
+    simple.reserve(8);
+    assert_eq!(simple.resolve_into(&mut values, &mut det).unwrap(), n);
+    for c in 0..n {
+        assert_eq!(values.row(c), &payload(&[c as u32], &[E::ONE], &x, sym)[..]);
+    }
+}
+
+#[test]
+fn solution_gather_rows_into_and_add_and_panics() {
+    let (n, sym) = (40usize, 5usize);
+    let x = random_solution::<Gf8B>(n, sym, 0x5016);
+    let mut solver = Hybrid::<Gf8B>::new(n, sym);
+    for c in 0..n {
+        solver.push_binary_row(&[c as u32], &payload(&[c as u32], &[E::ONE], &x, sym));
+    }
+    let sol = solver.solve().unwrap();
+
+    let many: Vec<u32> = (0..68).map(|i| ((i * 7 + 1) % n) as u32).collect();
+    let cases: [&[u32]; 5] = [&[], &[3], &[0, 5, 5, 19], &many[..33], &many];
+    let init = common::noise(sym, 0x5017);
+
+    for cols in cases {
+        let mut expected_into = vec![0u8; sym];
+        for &c in cols {
+            fgf::ops::add_assign::<Gf8B>(&mut expected_into, sol.value(c as usize));
+        }
+        let mut dst_into = vec![0xA5u8; sym];
+        sol.gather_rows_into(cols, &mut dst_into);
+        assert_eq!(dst_into, expected_into);
+
+        let mut expected_add = init.clone();
+        for &c in cols {
+            fgf::ops::add_assign::<Gf8B>(&mut expected_add, sol.value(c as usize));
+        }
+        let mut dst_add = init.clone();
+        sol.gather_rows_add(cols, &mut dst_add);
+        assert_eq!(dst_add, expected_add);
+    }
+
+    // E3 checks name Solution::gather_rows_* and leave dst untouched.
+    let mut sentinel = [0x11, 0x22, 0x33, 0x44, 0x55];
+    common::assert_panics_with(
+        "Solution::gather_rows_into",
+        std::panic::AssertUnwindSafe(|| {
+            sol.gather_rows_into(&[0, n as u32], &mut sentinel);
+        }),
+    );
+    assert_eq!(sentinel, [0x11, 0x22, 0x33, 0x44, 0x55]);
+
+    common::assert_panics_with(
+        "Solution::gather_rows_add",
+        std::panic::AssertUnwindSafe(|| {
+            sol.gather_rows_add(&[0, n as u32], &mut sentinel);
+        }),
+    );
+    assert_eq!(sentinel, [0x11, 0x22, 0x33, 0x44, 0x55]);
+
+    let mut short = [0x99u8; 4];
+    common::assert_panics_with(
+        "Solution::gather_rows_into",
+        std::panic::AssertUnwindSafe(|| {
+            sol.gather_rows_into(&[], &mut short);
+        }),
+    );
+    assert_eq!(short, [0x99u8; 4]);
+
+    common::assert_panics_with(
+        "Solution::gather_rows_add",
+        std::panic::AssertUnwindSafe(|| {
+            sol.gather_rows_add(&[1], &mut short);
+        }),
+    );
+    assert_eq!(short, [0x99u8; 4]);
+}
+
+#[test]
+fn hybrid_plan_matches_hybrid_across_symbol_lengths_and_none_rows() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<HybridPlan<Gf8B>>();
+    assert_send_sync::<HybridPlanScratch<Gf8B>>();
+
+    // Mixed system: binary peeling, stopping set, field rows, and deferred rows.
+    let (n, band) = (36usize, 8usize);
+    let (sys, initial, _) = dense_band_system(n, band, 0x91A4_0001);
+    let mut hybrid_before = build_hybrid_deferring(&sys, band, &initial);
+    // Compile BEFORE any solve runs.
+    let plan_before = hybrid_before.compile_plan();
+    // Solve with defer == false (invalidates cached analysis), then compile again.
+    let _ = hybrid_before.solve_reported(false).unwrap();
+    let plan_after_eager = hybrid_before.compile_plan();
+    // Solve with defer == true (caches analysis), then compile again.
+    let _ = hybrid_before.solve().unwrap();
+    let plan_after_cached = hybrid_before.compile_plan();
+
+    assert_eq!(plan_before.cols(), n);
+    assert_eq!(plan_before.equations(), sys.rows.len());
+    assert_eq!(plan_before.rank(), plan_after_eager.rank());
+    assert_eq!(plan_before.rank(), plan_after_cached.rank());
+    assert_eq!(plan_before.determined(), plan_after_cached.determined());
+    assert_eq!(plan_before.is_full_rank(), plan_before.rank() == n);
+
+    let mut scratch = HybridPlanScratch::<Gf8B>::new();
+    for sym_len in [0usize, 1, 7, 32, 97] {
+        let x = random_solution::<Gf8B>(n, sym_len, 0x91A4_1000 ^ sym_len as u64);
+        let mut flat_rhs = Vec::with_capacity(sys.rows.len() * sym_len);
+        let mut expected_hybrid = Hybrid::<Gf8B>::with_initial_inactive(n, sym_len, &initial);
+        let defer_from = sys.rows.len() - band;
+        for (i, (support, coeffs, _)) in sys.rows.iter().enumerate() {
+            let p = payload(support, coeffs, &x, sym_len);
+            flat_rhs.extend_from_slice(&p);
+            if i >= defer_from {
+                expected_hybrid.push_deferred_field_row(support, coeffs, &p);
+            } else if coeffs.iter().all(|c| c.is_one()) {
+                expected_hybrid.push_binary_row(support, &p);
+            } else {
+                expected_hybrid.push_field_row(support, coeffs, &p);
+            }
+        }
+        let expected_sol = expected_hybrid.solve().unwrap();
+
+        let mut values = Matrix::<Gf8B>::from_rows(n, sym_len, &vec![0xA5u8; n * sym_len]).unwrap();
+        let rank = plan_before
+            .solve_into(&flat_rhs, sym_len, &mut values, &mut scratch)
+            .unwrap();
+        assert_eq!(rank, expected_sol.rank());
+        for col in 0..n {
+            assert_eq!(
+                plan_before.is_determined(col),
+                expected_sol.is_determined(col)
+            );
+            if plan_before.is_determined(col) {
+                assert_eq!(
+                    values.row(col),
+                    expected_sol.value(col),
+                    "sym_len={sym_len} col={col}"
+                );
+            }
+        }
+
+        // `solve_rows_into` with `None` agrees with explicit zero payloads in
+        // `solve_into`, including reporting identical errors on an inconsistent
+        // overdetermined slice and identical values on an independent system.
+        let mut zeroed_flat = flat_rhs.clone();
+        let zero_slice = vec![0u8; sym_len];
+        for r in 0..sys.rows.len() {
+            if r % 3 == 0 {
+                zeroed_flat[r * sym_len..(r + 1) * sym_len].copy_from_slice(&zero_slice);
+            }
+        }
+        let mut values_flat = Matrix::<Gf8B>::zeros(n, sym_len).unwrap();
+        let mut values_rows =
+            Matrix::<Gf8B>::from_rows(n, sym_len, &vec![0x5Au8; n * sym_len]).unwrap();
+        let r_flat =
+            plan_after_cached.solve_into(&zeroed_flat, sym_len, &mut values_flat, &mut scratch);
+        let r_rows = plan_after_cached.solve_rows_into(
+            |r| {
+                if r % 3 == 0 {
+                    None
+                } else {
+                    Some(&flat_rhs[r * sym_len..(r + 1) * sym_len])
+                }
+            },
+            sym_len,
+            &mut values_rows,
+            &mut scratch,
+        );
+        assert_eq!(r_flat, r_rows);
+        if r_flat.is_ok() {
+            assert_eq!(values_flat, values_rows);
+        }
+
+        // Consistent full-rank system mixing non-deferred and deferred rows
+        // where zero RHS rows come via `None` vs `&[0; sym_len]`.
+        let mut h_indep = Hybrid::<Gf8B>::with_initial_inactive(10, sym_len, &[8, 9]);
+        let mut indep_rhs = Vec::new();
+        for c in 0..8usize {
+            let p: Vec<u8> = (0..sym_len)
+                .map(|b| {
+                    if c % 3 == 0 {
+                        0
+                    } else {
+                        ((c * 7 + b + 1) & 0xFF) as u8
+                    }
+                })
+                .collect();
+            h_indep.push_binary_row(&[c as u32], &p);
+            indep_rhs.extend_from_slice(&p);
+        }
+        let d_a = vec![Gf8B::decode(&[0x03]), E::ONE, E::ONE];
+        let d_b = vec![Gf8B::decode(&[0x05]), Gf8B::decode(&[0x07])];
+        let p_a = vec![0u8; sym_len];
+        let p_b: Vec<u8> = (0..sym_len).map(|b| (0x41 ^ b) as u8).collect();
+        h_indep.push_deferred_field_row(&[0, 8, 9], &d_a, &p_a);
+        indep_rhs.extend_from_slice(&p_a);
+        h_indep.push_deferred_field_row(&[8, 9], &d_b, &p_b);
+        indep_rhs.extend_from_slice(&p_b);
+        let plan_indep = h_indep.compile_plan();
+        let mut indep_flat_vals = Matrix::<Gf8B>::zeros(10, sym_len).unwrap();
+        let mut indep_row_vals =
+            Matrix::<Gf8B>::from_rows(10, sym_len, &vec![0x5Au8; 10 * sym_len]).unwrap();
+        let ri_flat = plan_indep
+            .solve_into(&indep_rhs, sym_len, &mut indep_flat_vals, &mut scratch)
+            .unwrap();
+        let ri_rows = plan_indep
+            .solve_rows_into(
+                |r| {
+                    if (r < 8 && r % 3 == 0) || r == 8 {
+                        None
+                    } else {
+                        Some(&indep_rhs[r * sym_len..(r + 1) * sym_len])
+                    }
+                },
+                sym_len,
+                &mut indep_row_vals,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(ri_flat, ri_rows);
+        assert_eq!(indep_flat_vals, indep_row_vals);
+    }
+}
+
+#[test]
+fn deferred_band_sizes_16_64_and_above_with_eager_deferred_and_plan() {
+    for band in [5usize, 16, 17, 40, 64, 65, 80] {
+        let n = 2 * band + 14;
+        let (sys, initial, _) = dense_band_system(n, band, 0xBAD0_0000 ^ band as u64);
+        assert_matches_ple_with(&sys, &initial);
+
+        let (deferred_sol, deferred_stats) = build_hybrid_deferring(&sys, band, &initial)
+            .solve_reported(true)
+            .unwrap();
+        let (eager_sol, eager_stats) = build_hybrid_deferring(&sys, band, &initial)
+            .solve_reported(false)
+            .unwrap();
+        assert_eq!(deferred_stats.deferred_rows, band);
+        assert_eq!(eager_stats.deferred_rows, band);
+        assert_agree_on_determined(&deferred_sol, &eager_sol, n);
+
+        let mut hybrid = build_hybrid_deferring(&sys, band, &initial);
+        let plan = hybrid.compile_plan();
+        let mut flat_rhs = Vec::with_capacity(sys.rows.len() * sys.sym);
+        for (_, _, rhs) in &sys.rows {
+            flat_rhs.extend_from_slice(rhs);
+        }
+        let mut values = Matrix::<Gf8B>::zeros(n, sys.sym).unwrap();
+        let mut scratch = HybridPlanScratch::new();
+        let rank = plan
+            .solve_into(&flat_rhs, sys.sym, &mut values, &mut scratch)
+            .unwrap();
+        assert_eq!(rank, deferred_sol.rank());
+        for c in 0..n {
+            if plan.is_determined(c) {
+                assert_eq!(values.row(c), deferred_sol.value(c), "band={band} col={c}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hybrid_plan_rank_deficient_degenerate_and_inconsistent() {
+    // 1. Rank-deficient with deferred and non-deferred rows.
+    let (n, sym) = (18usize, 3usize);
+    let x = random_solution::<Gf8B>(n, sym, 0x00D4_4199);
+    let alpha = Gf8B::decode(&[0x1B]);
+    let mut hybrid = Hybrid::<Gf8B>::new(n, sym);
+    let mut flat_rhs = Vec::new();
+    for c in 0..10u32 {
+        let p = payload(&[c], &[E::ONE], &x, sym);
+        hybrid.push_binary_row(&[c], &p);
+        flat_rhs.extend_from_slice(&p);
+    }
+    let mut st = 0x00D4_4299_u64;
+    for _ in 0..4 {
+        let cols = support(12, 6, &mut st);
+        let coeffs = vec![alpha; cols.len()];
+        let p = payload(&cols, &coeffs, &x, sym);
+        hybrid.push_deferred_field_row(&cols, &coeffs, &p);
+        flat_rhs.extend_from_slice(&p);
+    }
+    let plan = hybrid.compile_plan();
+    let sol = hybrid.solve().unwrap();
+    assert!(!plan.is_full_rank());
+    let mut values = Matrix::<Gf8B>::from_rows(n, sym, &vec![0xFFu8; n * sym]).unwrap();
+    let mut scratch = HybridPlanScratch::new();
+    let rank = plan
+        .solve_into(&flat_rhs, sym, &mut values, &mut scratch)
+        .unwrap();
+    assert_eq!(rank, sol.rank());
+    for c in 0..n {
+        assert_eq!(plan.is_determined(c), sol.is_determined(c));
+        if plan.is_determined(c) {
+            assert_eq!(values.row(c), sol.value(c));
+        }
+    }
+
+    // 2. Degenerate: 0 equations over >0 cols, and >0 equations over 0 cols.
+    let mut empty_eq = Hybrid::<Gf8B>::new(5, 2);
+    let plan_empty = empty_eq.compile_plan();
+    assert_eq!(plan_empty.rank(), 0);
+    assert_eq!(plan_empty.determined(), &[false; 5]);
+    let mut vals_empty = Matrix::<Gf8B>::from_rows(5, 2, &[0x77u8; 10]).unwrap();
+    plan_empty
+        .solve_into(&[], 2, &mut vals_empty, &mut scratch)
+        .unwrap();
+    assert_eq!(vals_empty, Matrix::<Gf8B>::zeros(5, 2).unwrap());
+
+    let mut zero_cols = Hybrid::<Gf8B>::new(0, 1);
+    zero_cols.push_binary_row(&[], &[0]);
+    zero_cols.push_deferred_field_row(&[], &[], &[0]);
+    let plan_zc = zero_cols.compile_plan();
+    assert!(plan_zc.is_full_rank());
+    let mut vals_zc = Matrix::<Gf8B>::zeros(0, 1).unwrap();
+    assert_eq!(
+        plan_zc
+            .solve_into(&[0, 0], 1, &mut vals_zc, &mut scratch)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        plan_zc
+            .solve_into(&[0, 1], 1, &mut vals_zc, &mut scratch)
+            .unwrap_err()
+            .row,
+        1
+    );
+    assert_eq!(
+        plan_zc
+            .solve_rows_into(
+                |r| if r == 0 { None } else { Some(&[1u8]) },
+                1,
+                &mut vals_zc,
+                &mut scratch
+            )
+            .unwrap_err()
+            .row,
+        1
+    );
+
+    // 3. Non-deferred + deferred inconsistencies match Hybrid::solve.
+    let (n, band) = (32usize, 6usize);
+    let (mut sys, initial, _) = dense_band_system(n, band, 0x001F_C044);
+    let (dup_sup, dup_coeff, dup_rhs) = sys.rows[0].clone();
+    sys.rows.push((dup_sup, dup_coeff, dup_rhs));
+    // Defer the last (band + 1) dense rows while keeping the duplicate non-deferred, then corrupt it.
+    let mut h_nondef = Hybrid::<Gf8B>::with_initial_inactive(n, sys.sym, &initial);
+    for (i, (sup, co, rhs)) in sys.rows.iter().enumerate() {
+        if i >= sys.rows.len() - band - 1 && i < sys.rows.len() - 1 {
+            h_nondef.push_deferred_field_row(sup, co, rhs);
+        } else if co.iter().all(|c| c.is_one()) {
+            h_nondef.push_binary_row(sup, rhs);
+        } else {
+            h_nondef.push_field_row(sup, co, rhs);
+        }
+    }
+    let p_nondef = h_nondef.compile_plan();
+    let mut bad_rhs = Vec::new();
+    for (_, _, rhs) in &sys.rows {
+        bad_rhs.extend_from_slice(rhs);
+    }
+    let last = sys.rows.len() - 1;
+    bad_rhs[last * sys.sym] ^= 0xFF;
+    h_nondef.replace_rhs(last, &bad_rhs[last * sys.sym..(last + 1) * sys.sym]);
+    let expected_err = h_nondef.solve().unwrap_err();
+    let mut vals = Matrix::<Gf8B>::zeros(n, sys.sym).unwrap();
+    let got_err = p_nondef
+        .solve_into(&bad_rhs, sys.sym, &mut vals, &mut scratch)
+        .unwrap_err();
+    assert_eq!(got_err, expected_err);
+
+    // Also test `None` vs `Some` on an inconsistent non-deferred equation (row 0 = nonzero).
+    let mut h_none_inc = Hybrid::<Gf8B>::new(2, 1);
+    h_none_inc.push_binary_row(&[0], &[1]);
+    h_none_inc.push_binary_row(&[0], &[1]);
+    let p_none_inc = h_none_inc.compile_plan();
+    let mut v2 = Matrix::<Gf8B>::zeros(2, 1).unwrap();
+    let mut sc2 = HybridPlanScratch::new();
+    assert_eq!(
+        p_none_inc
+            .solve_rows_into(
+                |r| if r == 0 { Some(&[1]) } else { None },
+                1,
+                &mut v2,
+                &mut sc2
+            )
+            .unwrap_err()
+            .row,
+        1
+    );
+}
+
+#[test]
+fn hybrid_plan_e3_panics_before_writing_values() {
+    let mut solver = Hybrid::<Gf16>::new(3, 2);
+    solver.push_binary_row(&[0], &[1, 0]);
+    solver.push_binary_row(&[1], &[2, 0]);
+    let plan = solver.compile_plan();
+    let mut scratch = HybridPlanScratch::<Gf16>::new();
+
+    common::assert_panics_with("HybridPlan::is_determined", || {
+        let _ = plan.is_determined(3);
+    });
+
+    let sentinel = [0xA5u8; 6];
+    let mut values = Matrix::<Gf16>::from_rows(3, 1, &sentinel).unwrap();
+
+    // Unaligned sym_len.
+    common::assert_panics_with(
+        "HybridPlan::solve_into",
+        std::panic::AssertUnwindSafe(|| {
+            let _ = plan.solve_into(&[0; 6], 3, &mut values, &mut scratch);
+        }),
+    );
+    assert_eq!(values, Matrix::<Gf16>::from_rows(3, 1, &sentinel).unwrap());
+
+    // Wrong rhs slice length.
+    common::assert_panics_with(
+        "HybridPlan::solve_into",
+        std::panic::AssertUnwindSafe(|| {
+            let _ = plan.solve_into(&[0; 2], 2, &mut values, &mut scratch);
+        }),
+    );
+    assert_eq!(values, Matrix::<Gf16>::from_rows(3, 1, &sentinel).unwrap());
+
+    // Wrong values shape.
+    let mut wrong_rows = Matrix::<Gf16>::from_rows(2, 1, &[0x5Au8; 4]).unwrap();
+    common::assert_panics_with(
+        "HybridPlan::solve_into",
+        std::panic::AssertUnwindSafe(|| {
+            let _ = plan.solve_into(&[0; 4], 2, &mut wrong_rows, &mut scratch);
+        }),
+    );
+    assert_eq!(
+        wrong_rows,
+        Matrix::<Gf16>::from_rows(2, 1, &[0x5Au8; 4]).unwrap()
+    );
+
+    let mut wrong_cols = Matrix::<Gf16>::from_rows(3, 2, &[0x3Cu8; 12]).unwrap();
+    common::assert_panics_with(
+        "HybridPlan::solve_rows_into",
+        std::panic::AssertUnwindSafe(|| {
+            let _ = plan.solve_rows_into(|_| None, 2, &mut wrong_cols, &mut scratch);
+        }),
+    );
+    assert_eq!(
+        wrong_cols,
+        Matrix::<Gf16>::from_rows(3, 2, &[0x3Cu8; 12]).unwrap()
+    );
+
+    // Wrong slice length on the last row must panic before writing values.
+    common::assert_panics_with(
+        "HybridPlan::solve_rows_into",
+        std::panic::AssertUnwindSafe(|| {
+            let _ = plan.solve_rows_into(
+                |r| if r == 0 { Some(&[1, 0]) } else { Some(&[1]) },
+                2,
+                &mut values,
+                &mut scratch,
+            );
+        }),
+    );
+    assert_eq!(values, Matrix::<Gf16>::from_rows(3, 1, &sentinel).unwrap());
+}
+
+#[test]
+fn incremental_resolve_extends_rank_across_single_and_batch_pushes() {
+    let (n, band, sym) = (64usize, 8usize, 16usize);
+    let initial: Vec<u32> = ((n - band) as u32..n as u32).collect();
+    let x = random_solution::<Gf8B>(n, sym, 0x1C01_0001);
+    let mut state = 0x1C01_0002u64;
+
+    // Build an initially underdetermined system (skipping 4 rows of the band
+    // and several LT rows) so initial rank < n while keeping a nontrivial
+    // sparse pivot set and dense residual.
+    let mut sys = System::<Gf8B>::new(n, sym);
+    for r in 0..(n - band - 4) {
+        let mut sup = vec![r as u32];
+        if r + 1 < n - band {
+            sup.push((r + 1) as u32);
+        }
+        sup.push((n - band + (r % band)) as u32);
+        sup.sort_unstable();
+        sup.dedup();
+        let coeffs = vec![E::ONE; sup.len()];
+        sys.push_consistent(sup, coeffs, &x);
+    }
+    let alpha = Gf8B::decode(&[2]);
+    let deferred_start = sys.rows.len();
+    for b in 0..(band / 2) {
+        let sup: Vec<u32> = (0..n as u32).collect();
+        let mut c = E::ONE;
+        let coeffs: Vec<_> = sup
+            .iter()
+            .map(|_| {
+                let v = c;
+                c = c.mul(alpha.add(Gf8B::decode(&[(b + 1) as u8])));
+                v
+            })
+            .collect();
+        sys.push_consistent(sup, coeffs, &x);
+    }
+
+    let mut solver = Hybrid::<Gf8B>::with_initial_inactive(n, sym, &initial);
+    for (idx, (sup, coeffs, rhs)) in sys.rows.iter().enumerate() {
+        if idx >= deferred_start {
+            solver.push_deferred_field_row(sup, coeffs, rhs);
+        } else {
+            solver.push_binary_row(sup, rhs);
+        }
+    }
+
+    let mut values = Matrix::<Gf8B>::zeros(n, sym).unwrap();
+    let mut det = vec![false; n];
+    let r0 = solver.resolve_into(&mut values, &mut det).unwrap();
+    assert!(r0 < n, "initial system should be rank-deficient");
+
+    let check_matches_fresh = |solver_rank: usize,
+                               solver_det: &[bool],
+                               solver_vals: &Matrix<Gf8B>,
+                               reference_sys: &System<Gf8B>| {
+        let expected = reference_sys.build_hybrid_with(&initial).solve().unwrap();
+        assert_eq!(solver_rank, expected.rank());
+        for c in 0..n {
+            assert_eq!(solver_det[c], expected.is_determined(c), "col {c}");
+            if expected.is_determined(c) {
+                assert_eq!(solver_vals.row(c), expected.value(c), "col {c}");
+            }
+        }
+    };
+    check_matches_fresh(r0, &det, &values, &sys);
+
+    // Stage 1: push single binary rows one at a time (`delta == 1`, 1-lane release).
+    for extra in 0..4 {
+        let sup = support(n, 3 + (extra % 4), &mut state);
+        let coeffs = vec![E::ONE; sup.len()];
+        let rhs = payload(&sup, &coeffs, &x, sym);
+        solver.push_binary_row(&sup, &rhs);
+        sys.rows.push((sup, coeffs, rhs));
+        let rank = solver.resolve_into(&mut values, &mut det).unwrap();
+        check_matches_fresh(rank, &det, &values, &sys);
+    }
+
+    // Stage 2: push a mixed 4-row batch (binary + field + deferred + empty 0=0)
+    // exercising the 16-lane release path.
+    {
+        let s1 = support(n, 5, &mut state);
+        let c1 = vec![E::ONE; s1.len()];
+        let r1 = payload(&s1, &c1, &x, sym);
+        solver.push_binary_row(&s1, &r1);
+        sys.rows.push((s1, c1, r1));
+
+        let s2 = support(n, 6, &mut state);
+        let c2: Vec<_> = (0..s2.len())
+            .map(|i| Gf8B::decode(&[(i * 7 + 3) as u8]))
+            .collect();
+        let r2 = payload(&s2, &c2, &x, sym);
+        solver.push_field_row(&s2, &c2, &r2);
+        sys.rows.push((s2, c2, r2));
+
+        let s3 = support(n, 8, &mut state);
+        let c3: Vec<_> = (0..s3.len())
+            .map(|i| Gf8B::decode(&[(i * 11 + 5) as u8]))
+            .collect();
+        let r3 = payload(&s3, &c3, &x, sym);
+        solver.push_deferred_field_row(&s3, &c3, &r3);
+        sys.rows.push((s3, c3, r3));
+
+        // Consistent empty row `0 = 0`.
+        let z = vec![0u8; sym];
+        solver.push_binary_row(&[], &z);
+        sys.rows.push((Vec::new(), Vec::new(), z));
+
+        let rank = solver.resolve_into(&mut values, &mut det).unwrap();
+        check_matches_fresh(rank, &det, &values, &sys);
+    }
+
+    // Stage 3: push a 20-row batch (including basis-completing unit rows)
+    // exercising the 64-lane release path and reaching full rank.
+    for j in 0..20usize {
+        let sup = if j < band {
+            vec![(n - band + j) as u32]
+        } else {
+            support(n, 4, &mut state)
+        };
+        let coeffs = vec![E::ONE; sup.len()];
+        let rhs = payload(&sup, &coeffs, &x, sym);
+        solver.push_binary_row(&sup, &rhs);
+        sys.rows.push((sup, coeffs, rhs));
+    }
+    let full_rank = solver.resolve_into(&mut values, &mut det).unwrap();
+    assert_eq!(full_rank, n);
+    check_matches_fresh(full_rank, &det, &values, &sys);
+
+    // Compiling a plan from the incrementally extended analysis must solve
+    // arbitrary new payloads identically to a fresh solve.
+    let plan = solver.compile_plan();
+    let y = random_solution::<Gf8B>(n, sym, 0x1C01_9999);
+    let mut flat_y = Vec::with_capacity(sys.rows.len() * sym);
+    for (sup, coeffs, _) in &sys.rows {
+        flat_y.extend_from_slice(&payload(sup, coeffs, &y, sym));
+    }
+    let mut plan_vals = Matrix::<Gf8B>::zeros(n, sym).unwrap();
+    let mut scratch = HybridPlanScratch::<Gf8B>::new();
+    assert_eq!(
+        plan.solve_into(&flat_y, sym, &mut plan_vals, &mut scratch)
+            .unwrap(),
+        n
+    );
+    for c in 0..n {
+        assert_eq!(plan_vals.row(c), System::<Gf8B>::pack(&y[c]).as_slice());
+    }
+
+    // A full `solve_into` after incremental extension must reset cleanly and match.
+    let fresh_after = solver.solve_into(&mut values, &mut det).unwrap();
+    assert_eq!(fresh_after, n);
+    check_matches_fresh(fresh_after, &det, &values, &sys);
+
+    // Pushing an inconsistent row incrementally must report `InconsistentError`.
+    let mut bad = payload(&[0, 1], &[E::ONE, E::ONE], &x, sym);
+    bad[0] ^= 0x55;
+    solver.push_binary_row(&[0, 1], &bad);
+    assert!(matches!(
+        solver.resolve_into(&mut values, &mut det),
+        Err(InconsistentError { .. })
+    ));
+}
+
+#[test]
+fn incremental_resolve_prime_field_and_fallback_thresholds() {
+    use fgf::prime::Mersenne31;
+
+    // Prime field (characteristic > 2): single-row incremental completion and inconsistency.
+    let n = 16usize;
+    let sym = 2usize;
+    let sym_len = sym * Mersenne31::BYTES;
+    let x = random_solution::<Mersenne31>(n, sym, 0x3100_0001);
+    let mut sys = System::<Mersenne31>::new(n, sym);
+    let mut solver = Hybrid::<Mersenne31>::with_initial_inactive(n, sym_len, &[14, 15]);
+    for c in 0..14u32 {
+        let sup = vec![c, 14];
+        let coeffs = vec![Elem::<Mersenne31>::ONE, Elem::<Mersenne31>::from_raw(3)];
+        sys.push_consistent(sup.clone(), coeffs.clone(), &x);
+        let rhs = &sys.rows.last().unwrap().2;
+        solver.push_field_row(&sup, &coeffs, rhs);
+    }
+    let s14 = vec![14u32];
+    let c14 = vec![Elem::<Mersenne31>::from_raw(5)];
+    sys.push_consistent(s14.clone(), c14.clone(), &x);
+    solver.push_field_row(&s14, &c14, &sys.rows.last().unwrap().2);
+
+    let mut values = Matrix::<Mersenne31>::zeros(n, sym).unwrap();
+    let mut det = vec![false; n];
+    assert_eq!(solver.resolve_into(&mut values, &mut det).unwrap(), 15);
+    assert!(!det[15]);
+
+    // Push the missing 16th equation via binary (all-ones) push on a prime field.
+    let s15 = vec![0u32, 15];
+    let c15 = vec![Elem::<Mersenne31>::ONE, Elem::<Mersenne31>::ONE];
+    sys.push_consistent(s15.clone(), c15, &x);
+    solver.push_binary_row(&s15, &sys.rows.last().unwrap().2);
+    assert_eq!(solver.resolve_into(&mut values, &mut det).unwrap(), n);
+    let expected = sys.build_hybrid().solve().unwrap();
+    for c in 0..n {
+        assert!(det[c]);
+        assert_eq!(values.row(c), expected.value(c));
+    }
+
+    // Fallback when initial solve had 0 pivots (`pivots.is_empty()`), plus >64 delta fallback.
+    let mut zero_start = Hybrid::<Gf8B>::new(4, 1);
+    let mut zvals = Matrix::<Gf8B>::zeros(4, 1).unwrap();
+    let mut zdet = [false; 4];
+    assert_eq!(zero_start.resolve_into(&mut zvals, &mut zdet).unwrap(), 0);
+    for c in 0..4u32 {
+        zero_start.push_binary_row(&[c], &[(c + 1) as u8]);
+    }
+    assert_eq!(zero_start.resolve_into(&mut zvals, &mut zdet).unwrap(), 4);
+    for c in 0..4 {
+        assert_eq!(zvals.row(c), &[(c + 1) as u8]);
+    }
+
+    // Large batch (> 64 rows) after a cached solve takes the full re-analysis fallback.
+    let mut batch = Hybrid::<Gf8B>::new(4, 1);
+    batch.push_binary_row(&[0], &[0x11]);
+    assert_eq!(batch.resolve_into(&mut zvals, &mut zdet).unwrap(), 1);
+    for _ in 0..66 {
+        batch.push_binary_row(&[0], &[0x11]);
+    }
+    for c in 1..4u32 {
+        batch.push_binary_row(&[c], &[(0x20 + c) as u8]);
+    }
+    assert_eq!(batch.resolve_into(&mut zvals, &mut zdet).unwrap(), 4);
+    assert_eq!(zvals.row(0), &[0x11]);
+    assert_eq!(zvals.row(3), &[0x23]);
+}
+
+#[test]
+fn incremental_resolve_in_place_lu_update_covers_column_swap_and_dependent_rows() {
+    // Square system where the dense inactive block (cols 4..8) has 4 rows of
+    // rank 2 (leaving 2 spare slots in `rank_ple` for in-place `try_extend_row`).
+    let n = 8usize;
+    let sym = 4usize;
+    let initial = [4u32, 5, 6, 7];
+    let x = random_solution::<Gf8B>(n, sym, 0xFACE_0001);
+    let mut sys = System::<Gf8B>::new(n, sym);
+    let mut solver = Hybrid::<Gf8B>::with_initial_inactive(n, sym, &initial);
+
+    // 4 sparse pivots on cols 0..4 coupled into inactive cols 4..8.
+    for c in 0..4u32 {
+        let sup = vec![c, 4 + (c % 4)];
+        let coeffs = vec![E::ONE; 2];
+        sys.push_consistent(sup.clone(), coeffs, &x);
+        solver.push_binary_row(&sup, &sys.rows.last().unwrap().2);
+    }
+    // 4 dense rows on cols 4..8 with rank 2 (col 4 and col 6 pivoted via column swap,
+    // plus 2 dependent duplicates so `rank_ple.rows() == 4 > rank == 2`).
+    let dense_rows: [(Vec<u32>, Vec<u8>); 4] = [
+        (vec![5, 7], vec![2, 3]), // pivots on col 5 (triggers q swap 0 <-> 1)
+        (vec![4, 5, 6], vec![1, 4, 5]),
+        (vec![5, 7], vec![2, 3]),             // duplicate -> dependent
+        (vec![4, 5, 6, 7], vec![1, 6, 5, 3]), // sum of rows 0 and 1 -> dependent
+    ];
+    for (sup, raw) in &dense_rows {
+        let coeffs: Vec<_> = raw.iter().map(|&b| Gf8B::decode(&[b])).collect();
+        sys.push_consistent(sup.clone(), coeffs.clone(), &x);
+        solver.push_field_row(sup, &coeffs, &sys.rows.last().unwrap().2);
+    }
+
+    let mut values = Matrix::<Gf8B>::zeros(n, sym).unwrap();
+    let mut det = vec![false; n];
+    assert_eq!(solver.resolve_into(&mut values, &mut det).unwrap(), 6);
+
+    // 1. Push a dependent row -> `try_extend_row` returns `false`, rank stays 6.
+    {
+        let dep_sup = vec![5, 7];
+        let dep_coeffs = vec![Gf8B::decode(&[4]), Gf8B::decode(&[6])]; // 2 * dense[0]
+        sys.push_consistent(dep_sup.clone(), dep_coeffs.clone(), &x);
+        solver.push_field_row(&dep_sup, &dep_coeffs, &sys.rows.last().unwrap().2);
+        assert_eq!(solver.resolve_into(&mut values, &mut det).unwrap(), 6);
+    }
+
+    // 2. Push a row pivoting on the last column `c == 3 != r == 2` (column swap in `try_extend_row`).
+    {
+        let sup = vec![0, 7];
+        let coeffs = vec![E::ONE, Gf8B::decode(&[7])];
+        sys.push_consistent(sup.clone(), coeffs.clone(), &x);
+        solver.push_field_row(&sup, &coeffs, &sys.rows.last().unwrap().2);
+        let rank = solver.resolve_into(&mut values, &mut det).unwrap();
+        assert_eq!(rank, 7);
+        let expected = sys.build_hybrid_with(&initial).solve().unwrap();
+        assert_eq!(expected.rank(), 7);
+        for c in 0..n {
+            assert_eq!(det[c], expected.is_determined(c));
+            if expected.is_determined(c) {
+                assert_eq!(values.row(c), expected.value(c));
+            }
+        }
+    }
+
+    // 3. Push the final independent row completing full rank 8 (`free == 0`).
+    {
+        let sup = vec![1, 6];
+        let coeffs = vec![E::ONE, Gf8B::decode(&[9])];
+        sys.push_consistent(sup.clone(), coeffs.clone(), &x);
+        solver.push_field_row(&sup, &coeffs, &sys.rows.last().unwrap().2);
+        let rank = solver.resolve_into(&mut values, &mut det).unwrap();
+        assert_eq!(rank, n);
+        for c in 0..n {
+            assert!(det[c]);
+            assert_eq!(values.row(c), System::<Gf8B>::pack(&x[c]).as_slice());
+        }
+    }
+
+    // 4. Push a consistent redundant row onto the already full-rank system
+    // (`dense_rank == g` early break in `extend_analysis`).
+    {
+        let sup = vec![0, 2, 5, 7];
+        let coeffs = vec![E::ONE; 4];
+        sys.push_consistent(sup.clone(), coeffs, &x);
+        solver.push_binary_row(&sup, &sys.rows.last().unwrap().2);
+        assert_eq!(solver.resolve_into(&mut values, &mut det).unwrap(), n);
+        for c in 0..n {
+            assert_eq!(values.row(c), System::<Gf8B>::pack(&x[c]).as_slice());
+        }
+    }
+
+    // 5. Compile a plan directly from the in-place extended analysis and verify it.
+    let plan = solver.compile_plan();
+    let y = random_solution::<Gf8B>(n, sym, 0xFACE_0002);
+    let mut flat_y = Vec::with_capacity(sys.rows.len() * sym);
+    for (sup, coeffs, _) in &sys.rows {
+        flat_y.extend_from_slice(&payload(sup, coeffs, &y, sym));
+    }
+    let mut pvals = Matrix::<Gf8B>::zeros(n, sym).unwrap();
+    let mut scratch = HybridPlanScratch::<Gf8B>::new();
+    assert_eq!(
+        plan.solve_into(&flat_y, sym, &mut pvals, &mut scratch)
+            .unwrap(),
+        n
+    );
+    for c in 0..n {
+        assert_eq!(pvals.row(c), System::<Gf8B>::pack(&y[c]).as_slice());
     }
 }

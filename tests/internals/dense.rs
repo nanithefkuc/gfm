@@ -7,7 +7,7 @@ use crate::{common, oracles};
 
 use common::{FanPaar32, Gf8B, Gf16, Gf64};
 use common::{all_images, draw, noise, perm_from_image, sample_dims};
-use fgf::{Elem, FieldBuffer};
+use fgf::{Elem, FieldBuffer, FieldElem};
 use gfm::dense::{ALIGN, Matrix, Perm, Ple, SmallMatrix, SolveScratch};
 use gfm::internals::MatrixInternals;
 use oracles::{crate_matrix, naive_mul, naive_noise, naive_of};
@@ -875,4 +875,122 @@ fn small_matrix_matches_ple_across_presentations() {
     check_small_rank_over::<common::Residue8, 17>(0x1D12);
     check_small_rank_over::<common::NormalGf8, 17>(0x1D13);
     check_small_rank_over::<common::Gf4Poly13, 17>(0x1D14);
+}
+
+fn gather_reference<F: FieldBuffer>(m: &Matrix<F>, rows: &[u32], init: Option<&[u8]>) -> Vec<u8> {
+    let mut out = vec![0u8; m.cols() * F::BYTES];
+    for c in 0..m.cols() {
+        let start = c * F::BYTES;
+        let end = start + F::BYTES;
+        let mut acc = match init {
+            Some(bytes) => F::decode(&bytes[start..end]),
+            None => Elem::<F>::ZERO,
+        };
+        for &r in rows {
+            acc = acc.add(m.get(r as usize, c));
+        }
+        F::encode(&mut out[start..end], acc);
+    }
+    out
+}
+
+fn check_matrix_gather<F: FieldBuffer>(mut m: Matrix<F>, init: &[u8]) {
+    let row_70: Vec<u32> = (0..70usize)
+        .map(|i| ((i * 11 + 3) % m.rows()) as u32)
+        .collect();
+    let last = (m.rows() - 1) as u32;
+    let small_multi = [2.min(last), 2.min(last), last, 2.min(last)];
+    let cases: [&[u32]; 6] = [&[], &[0], &[1, last], &small_multi, &row_70[..33], &row_70];
+
+    for round in 0..3 {
+        if round == 1 {
+            m.swap_rows(0, m.rows() - 1);
+            m.swap_rows(2, m.rows() / 2);
+        } else if round == 2 {
+            m.compact_rows();
+        }
+        for rows in cases {
+            let expected_into = gather_reference(&m, rows, None);
+            let mut dst_into = vec![0xA5u8; m.cols() * F::BYTES];
+            m.gather_rows_into(rows, &mut dst_into);
+            assert!(fgf::ops::is_equal::<F>(&dst_into, &expected_into));
+
+            let expected_add = gather_reference(&m, rows, Some(init));
+            let mut dst_add = init.to_vec();
+            m.gather_rows_add(rows, &mut dst_add);
+            assert!(fgf::ops::is_equal::<F>(&dst_add, &expected_add));
+        }
+    }
+}
+
+#[test]
+fn matrix_gather_rows_integration_checks() {
+    for cols in [5usize, 32, 65] {
+        let mut gf8 = Matrix::<Gf8B>::zeros(36, cols).unwrap();
+        fill_noise(&mut gf8, 0x6A70 + cols as u64);
+        check_matrix_gather(gf8, &noise(cols, 0x6A80 + cols as u64));
+
+        let mut gf16 = Matrix::<Gf16>::zeros(36, cols).unwrap();
+        fill_noise(&mut gf16, 0x6B70 + cols as u64);
+        check_matrix_gather(gf16, &noise(cols * 2, 0x6B80 + cols as u64));
+
+        let mut res = Matrix::<common::Residue8>::zeros(36, cols).unwrap();
+        fill_noise(&mut res, 0x6C70 + cols as u64);
+        check_matrix_gather(res, &noise(cols, 0x6C80 + cols as u64));
+    }
+
+    // Noncanonical Mersenne31 zero alias (0x7FFF_FFFF) + zero-column matrix.
+    let mut m31_raw = Vec::with_capacity(4 * 3 * 4);
+    for idx in 0..12u32 {
+        let v = if idx == 0 { 0x7FFF_FFFF } else { idx * 7 + 1 };
+        m31_raw.extend_from_slice(&v.to_le_bytes());
+    }
+    let m31 = Matrix::<common::Mersenne31>::from_rows(4, 3, &m31_raw).unwrap();
+    check_matrix_gather(m31, &noise(3 * 4, 0x6D80));
+
+    let zero_cols = Matrix::<Gf8B>::zeros(8, 0).unwrap();
+    let mut empty = [];
+    zero_cols.gather_rows_into(&[0, 3, 7], &mut empty);
+    zero_cols.gather_rows_add(&[0, 3, 7], &mut empty);
+}
+
+#[test]
+fn matrix_gather_rows_e3_panics_leave_dst_untouched() {
+    let mut m = Matrix::<Gf8B>::zeros(4, 5).unwrap();
+    fill_noise(&mut m, 0xE301);
+    let sentinel = [0xA5, 0x5A, 0x3C, 0xC3, 0x7E];
+
+    let mut dst = sentinel;
+    common::assert_panics_with(
+        "Matrix::gather_rows_into",
+        std::panic::AssertUnwindSafe(|| {
+            m.gather_rows_into(&[0, 4], &mut dst);
+        }),
+    );
+    assert_eq!(dst, sentinel);
+
+    common::assert_panics_with(
+        "Matrix::gather_rows_add",
+        std::panic::AssertUnwindSafe(|| {
+            m.gather_rows_add(&[0, 4], &mut dst);
+        }),
+    );
+    assert_eq!(dst, sentinel);
+
+    let mut short = [0x11, 0x22, 0x33];
+    common::assert_panics_with(
+        "Matrix::gather_rows_into",
+        std::panic::AssertUnwindSafe(|| {
+            m.gather_rows_into(&[], &mut short);
+        }),
+    );
+    assert_eq!(short, [0x11, 0x22, 0x33]);
+
+    common::assert_panics_with(
+        "Matrix::gather_rows_add",
+        std::panic::AssertUnwindSafe(|| {
+            m.gather_rows_add(&[0], &mut short);
+        }),
+    );
+    assert_eq!(short, [0x11, 0x22, 0x33]);
 }

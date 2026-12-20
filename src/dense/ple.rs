@@ -195,6 +195,71 @@ impl<F: FieldBuffer> Ple<F> {
     pub(crate) fn q_perm(&self) -> &Perm {
         &self.q
     }
+
+    /// Attempts to incorporate one new dense row (written into logical row
+    /// `self.rank` via `fill`) into the cached `L`/`U` factors in place.
+    ///
+    /// Requires `self.rank < self.rows()` and `self.rank < self.cols()`.
+    /// Returns `true` if the row is linearly independent (advancing `self.rank`
+    /// by one and updating `self.lu` and `self.q`), or `false` if dependent
+    /// (leaving `self.rank`, `self.q`, and rows `0..self.rank` of `self.lu`
+    /// unchanged).
+    ///
+    /// Note: only `rank()`, `lu_matrix()` rows `0..rank()`, and `q_perm()` are
+    /// maintained by this fast path (`p_perm()` and cached rank profiles are
+    /// not updated; callers track basis-row indices externally).
+    pub(crate) fn try_extend_row(&mut self, fill: impl FnOnce(&mut ViewMut<'_, F>, usize)) -> bool {
+        let r = self.rank;
+        let cols = self.lu.cols();
+        debug_assert!(r < self.lu.rows() && r < cols);
+
+        {
+            let mut view = self.lu.as_view_mut();
+            view.row_mut(r).fill(0);
+            fill(&mut view, r);
+        }
+
+        // Apply the existing column permutation `Q` (steps `0..r`) to row `r`.
+        let bytes = F::BYTES;
+        {
+            let row_slice = self.lu.row_mut(r);
+            for (i, &j) in self.q.swaps()[..r].iter().enumerate() {
+                if i != j {
+                    let bi = i * bytes;
+                    let bj = j * bytes;
+                    for w in 0..bytes {
+                        row_slice.swap(bi + w, bj + w);
+                    }
+                }
+            }
+        }
+
+        // Eliminate columns `0..r` against `U[0..r, 0..cols]`, storing `L[r, 0..r]`.
+        for k in 0..r {
+            let entry = self.lu.get(r, k);
+            if entry.is_zero() {
+                continue;
+            }
+            let factor = entry.mul(self.lu.get(k, k).inv());
+            self.lu.set(r, k, factor);
+            let (row_dst, row_src) = self.lu.two_live_rows(r, k);
+            crate::row_ops::sub_mul_add::<F>(
+                &mut row_dst[(k + 1) * bytes..cols * bytes],
+                factor,
+                &row_src[(k + 1) * bytes..cols * bytes],
+            );
+        }
+
+        let Some(c) = (r..cols).find(|&col| !self.lu.get(r, col).is_zero()) else {
+            return false;
+        };
+        if c != r {
+            self.lu.swap_cols(c, r);
+            self.q.record_swap(r, c);
+        }
+        self.rank = r + 1;
+        true
+    }
 }
 
 /// Factors one panel: up to `wend - wstart` pivot steps starting at row and
@@ -241,9 +306,9 @@ fn factor_panel<F: FieldBuffer>(
             mat.set(row, piv, factor);
             let (row_dst, row_src) = mat.two_live_rows(row, piv);
             let bytes = F::BYTES;
-            crate::row_ops::mul_add::<F>(
+            crate::row_ops::sub_mul_add::<F>(
                 &mut row_dst[(piv + 1) * bytes..wend * bytes],
-                factor.neg(),
+                factor,
                 &row_src[(piv + 1) * bytes..wend * bytes],
             );
         }
@@ -289,9 +354,9 @@ fn bulk_update<F: FieldBuffer>(mat: &mut Matrix<F>, frontier: usize, pivots: usi
             }
             let (row_dst, row_src) = mat.two_live_rows(row, src);
             let bytes = F::BYTES;
-            crate::row_ops::mul_add::<F>(
+            crate::row_ops::sub_mul_add::<F>(
                 &mut row_dst[wend * bytes..cols * bytes],
-                factor.neg(),
+                factor,
                 &row_src[wend * bytes..cols * bytes],
             );
         }
@@ -314,9 +379,9 @@ fn update_trailing_axpy<F: FieldBuffer>(
             }
             let (row_dst, row_src) = mat.two_live_rows(row, src);
             let bytes = F::BYTES;
-            crate::row_ops::mul_add::<F>(
+            crate::row_ops::sub_mul_add::<F>(
                 &mut row_dst[wend * bytes..cols * bytes],
-                factor.neg(),
+                factor,
                 &row_src[wend * bytes..cols * bytes],
             );
         }

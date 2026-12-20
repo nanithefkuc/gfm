@@ -17,7 +17,7 @@ use gfm::dense::{
     ALIGN, Matrix, Ple, SmallMatrix, SolveScratch, mul_add, mul_into, solve_lower_unit_assign,
     solve_upper_assign,
 };
-use gfm::hybrid::Hybrid;
+use gfm::hybrid::{Hybrid, HybridPlanScratch};
 use gfm::incremental::{Echelon, EchelonMode, Innovation};
 use oracles::{
     Naive, matrix_of, naive_det, naive_identity, naive_mul, naive_of, oracle_ple, oracle_rref,
@@ -566,6 +566,16 @@ fn solve_consistent<F: PrimeField>(
     let mut values = Matrix::<F>::zeros(n, sym_cols).unwrap();
     let mut determined = vec![false; n];
     let rank = hybrid.solve_into(&mut values, &mut determined).unwrap();
+    let plan = hybrid.compile_plan();
+    let mut plan_values = Matrix::<F>::zeros(n, sym_cols).unwrap();
+    let mut scratch = HybridPlanScratch::<F>::new();
+    let sym_len = sym_bytes::<F>(sym_cols);
+    let flat_rhs: Vec<u8> = rhs.iter().flatten().copied().collect();
+    let plan_rank = plan
+        .solve_into(&flat_rhs, sym_len, &mut plan_values, &mut scratch)
+        .unwrap();
+    assert_eq!(plan_rank, rank);
+    assert_eq!(plan.determined(), &determined[..]);
     let (rank_ref, consistent, sol_ref, determined_ref) =
         hybrid_reference::<F>(rows, rhs, n, sym_cols);
     assert!(consistent, "the case must be consistent");
@@ -574,10 +584,72 @@ fn solve_consistent<F: PrimeField>(
         assert_eq!(determined[col], expected, "determinedness at col {col}");
         if expected {
             assert_eq!(values.row(col), sol_ref.as_ref().unwrap().row(col));
+            assert_eq!(plan_values.row(col), sol_ref.as_ref().unwrap().row(col));
         }
     }
     let sol = naive_of::<F>(&values);
     assert_system_satisfied::<F>(rows, rhs, &sol);
+    assert_system_satisfied::<F>(rows, rhs, &naive_of::<F>(&plan_values));
+
+    // Also verify `solve_rows_into` with `None` rows matches explicit zero
+    // payloads (returning the same solution when consistent or same error
+    // when zeroing breaks overdetermined consistency) and verify `Solution::gather_rows_*`.
+    let mut row_vals = Matrix::<F>::zeros(n, sym_cols).unwrap();
+    let mut zeroed_flat = flat_rhs.clone();
+    let zero_sym = vec![0u8; sym_len];
+    for r in 0..rhs.len() {
+        if r % 2 == 0 {
+            zeroed_flat[r * sym_len..(r + 1) * sym_len].copy_from_slice(&zero_sym);
+        }
+    }
+    let mut flat_zero_vals = Matrix::<F>::zeros(n, sym_cols).unwrap();
+    let r1 = plan.solve_into(&zeroed_flat, sym_len, &mut flat_zero_vals, &mut scratch);
+    let r2 = plan.solve_rows_into(
+        |r| if r % 2 == 0 { None } else { Some(&rhs[r]) },
+        sym_len,
+        &mut row_vals,
+        &mut scratch,
+    );
+    assert_eq!(r1, r2);
+    if r1.is_ok() {
+        assert_eq!(flat_zero_vals, row_vals);
+    }
+
+    // All-`None` payloads solve a consistent zero-RHS system cleanly across any field.
+    let mut all_none_vals = Matrix::<F>::from_rows(n, sym_cols, &vec![1u8; n * sym_len]).unwrap();
+    let r_none = plan
+        .solve_rows_into(|_| None, sym_len, &mut all_none_vals, &mut scratch)
+        .unwrap();
+    assert_eq!(r_none, rank);
+    for (col, &is_det) in determined[..n].iter().enumerate() {
+        if is_det {
+            assert!(fgf::ops::is_zero::<F>(all_none_vals.row(col)));
+        }
+    }
+
+    let full_sol = hybrid.solve().unwrap();
+    let gather_cols: Vec<u32> = (0..n as u32).step_by(2).collect();
+    let mut gathered_into = vec![0xFFu8; sym_len];
+    full_sol.gather_rows_into(&gather_cols, &mut gathered_into);
+    let mut expected_gather = vec![Elem::<F>::ZERO; sym_cols];
+    for &c in &gather_cols {
+        for (s, slot) in expected_gather.iter_mut().enumerate() {
+            *slot = slot.add(F::decode(
+                &full_sol.value(c as usize)[s * F::BYTES..(s + 1) * F::BYTES],
+            ));
+        }
+    }
+    assert!(fgf::ops::is_equal::<F>(
+        &gathered_into,
+        &pack_row::<F>(&expected_gather)
+    ));
+    let mut gathered_add = pack_row::<F>(&expected_gather);
+    full_sol.gather_rows_add(&gather_cols, &mut gathered_add);
+    let doubled: Vec<Elem<F>> = expected_gather.iter().map(|e| e.add(*e)).collect();
+    assert!(fgf::ops::is_equal::<F>(
+        &gathered_add,
+        &pack_row::<F>(&doubled)
+    ));
     (rank, sol)
 }
 
@@ -846,4 +918,74 @@ fn small_matrix_singular_error_reports_rank() {
     check::<Mersenne31>();
     check::<Goldilocks>();
     check::<QuadMersenne31>();
+}
+
+#[test]
+fn hybrid_plan_and_gather_over_residue_and_noncanonical_lanes() {
+    fn check_noncanonical<F: FieldBuffer>(modulus: u64) {
+        let sym_cols = 2;
+        let sym_len = sym_cols * F::BYTES;
+        let mut hybrid = Hybrid::<F>::new(4, sym_len);
+        let c2 = Elem::<F>::from_raw_u64(2);
+        let c3 = Elem::<F>::from_raw_u64(3);
+        let c5 = Elem::<F>::from_raw_u64(5);
+        // Noncanonical aliases: modulus == 0, modulus + 7 == 7.
+        let mut rhs0 = vec![0u8; sym_len];
+        rhs0[..F::BYTES].copy_from_slice(&modulus.to_le_bytes()[..F::BYTES]);
+        rhs0[F::BYTES..].copy_from_slice(&(modulus + 7).to_le_bytes()[..F::BYTES]);
+        let rhs1 = pack_row::<F>(&[c3, c5]);
+        let mut rhs2 = vec![0u8; sym_len];
+        rhs2[..F::BYTES].copy_from_slice(&(modulus + 4).to_le_bytes()[..F::BYTES]);
+        rhs2[F::BYTES..].copy_from_slice(&(modulus + 1).to_le_bytes()[..F::BYTES]);
+
+        hybrid.push_binary_row(&[0, 1], &rhs0);
+        hybrid.push_field_row(&[1, 2], &[c2, Elem::<F>::ONE], &rhs1);
+        hybrid.push_deferred_field_row(&[0, 2, 3], &[c3, c2, c5], &rhs2);
+        hybrid.push_binary_row(&[3], &rhs0);
+
+        let sol = hybrid.solve().unwrap();
+        assert!(sol.is_full_rank());
+        let plan = hybrid.compile_plan();
+        assert!(plan.is_full_rank());
+        let mut flat = Vec::new();
+        flat.extend_from_slice(&rhs0);
+        flat.extend_from_slice(&rhs1);
+        flat.extend_from_slice(&rhs2);
+        flat.extend_from_slice(&rhs0);
+
+        let mut plan_vals = Matrix::<F>::zeros(4, sym_cols).unwrap();
+        let mut scratch = HybridPlanScratch::<F>::new();
+        assert_eq!(
+            plan.solve_into(&flat, sym_len, &mut plan_vals, &mut scratch)
+                .unwrap(),
+            4
+        );
+        for c in 0..4 {
+            assert!(fgf::ops::is_equal::<F>(plan_vals.row(c), sol.value(c)));
+        }
+
+        let mut gathered = vec![0u8; sym_len];
+        sol.gather_rows_into(&[0, 1, 3], &mut gathered);
+        let mut expected = [0u8; 16];
+        let exp = &mut expected[..sym_len];
+        fgf::ops::add_assign::<F>(exp, sol.value(0));
+        fgf::ops::add_assign::<F>(exp, sol.value(1));
+        fgf::ops::add_assign::<F>(exp, sol.value(3));
+        assert!(fgf::ops::is_equal::<F>(&gathered, exp));
+        sol.gather_rows_add(&[2], &mut gathered);
+        fgf::ops::add_assign::<F>(exp, sol.value(2));
+        assert!(fgf::ops::is_equal::<F>(&gathered, exp));
+    }
+
+    trait FromRawU64: Sized {
+        fn from_raw_u64(v: u64) -> Self;
+    }
+    impl<F: FieldBuffer> FromRawU64 for Elem<F> {
+        fn from_raw_u64(v: u64) -> Self {
+            F::decode(&v.to_le_bytes()[..F::BYTES])
+        }
+    }
+
+    check_noncanonical::<common::Residue8>(251);
+    check_noncanonical::<Mersenne31>(0x7FFF_FFFF);
 }

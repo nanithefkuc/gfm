@@ -47,6 +47,8 @@ pub struct Matrix<F: FieldBuffer> {
     /// Logical-to-physical row indirection; the data never moves for a row
     /// exchange, this map does.
     map: Vec<usize>,
+    /// Conservative hint: when `true`, `map[r] == r` for every `0 <= r < rows`.
+    identity_map: bool,
     field: PhantomData<F>,
 }
 
@@ -93,6 +95,7 @@ impl<F: FieldBuffer> Matrix<F> {
             cols,
             pitch,
             map: (0..rows).collect(),
+            identity_map: true,
             field: PhantomData,
         })
     }
@@ -181,6 +184,27 @@ impl<F: FieldBuffer> Matrix<F> {
         self.cols * F::BYTES
     }
 
+    /// Whether the logical-to-physical row map is known to be the identity.
+    #[inline]
+    pub(crate) const fn is_identity_map(&self) -> bool {
+        self.identity_map
+    }
+
+    /// Whether every logical row's byte offset in [`Self::region`] (and
+    /// [`Self::pitch`]) fits in `u32`.
+    #[inline]
+    pub(crate) fn row_offsets_fit_u32(&self) -> bool {
+        self.rows == 0
+            || (u32::try_from(self.pitch).is_ok()
+                && u32::try_from((self.rows - 1) * self.pitch).is_ok())
+    }
+
+    /// Physical row index of logical row `r`.
+    #[inline]
+    fn phys_row(&self, r: usize) -> usize {
+        if self.identity_map { r } else { self.map[r] }
+    }
+
     /// Byte offset of logical row `r` inside [`Self::region`].
     ///
     /// For callers that resolve many rows through an index table of their
@@ -197,7 +221,7 @@ impl<F: FieldBuffer> Matrix<F> {
             "Matrix::row_offset: row {r} out of bounds for {} rows",
             self.rows
         );
-        self.map[r] * self.pitch
+        self.phys_row(r) * self.pitch
     }
 
     /// The element at `(row, col)`, decoded from its little-endian bytes.
@@ -214,7 +238,7 @@ impl<F: FieldBuffer> Matrix<F> {
             self.rows,
             self.cols
         );
-        let start = self.map[row] * self.pitch + col * F::BYTES;
+        let start = self.phys_row(row) * self.pitch + col * F::BYTES;
         F::decode(&self.region()[start..start + F::BYTES])
     }
 
@@ -231,7 +255,7 @@ impl<F: FieldBuffer> Matrix<F> {
             self.rows,
             self.cols
         );
-        let start = self.map[row] * self.pitch + col * F::BYTES;
+        let start = self.phys_row(row) * self.pitch + col * F::BYTES;
         F::encode(&mut self.region_mut()[start..start + F::BYTES], value);
     }
 
@@ -249,7 +273,7 @@ impl<F: FieldBuffer> Matrix<F> {
             "Matrix::row: row {r} out of bounds for {} rows",
             self.rows
         );
-        let start = self.map[r] * self.pitch;
+        let start = self.phys_row(r) * self.pitch;
         &self.region()[start..start + self.live_bytes()]
     }
 
@@ -267,7 +291,7 @@ impl<F: FieldBuffer> Matrix<F> {
             "Matrix::row_mut: row {r} out of bounds for {} rows",
             self.rows
         );
-        let start = self.map[r] * self.pitch;
+        let start = self.phys_row(r) * self.pitch;
         let live = self.live_bytes();
         &mut self.region_mut()[start..start + live]
     }
@@ -286,7 +310,10 @@ impl<F: FieldBuffer> Matrix<F> {
             "Matrix::swap_rows: rows ({a}, {b}) out of bounds for {} rows",
             self.rows
         );
-        self.map.swap(a, b);
+        if a != b {
+            self.map.swap(a, b);
+            self.identity_map = false;
+        }
     }
 
     /// Applies `p` to the row order: afterwards, logical row `r` is what was
@@ -306,6 +333,7 @@ impl<F: FieldBuffer> Matrix<F> {
             self.rows
         );
         p.apply(&mut self.map);
+        self.identity_map = false;
     }
 
     /// Applies the inverse of `p` to the row order, without moving row data.
@@ -323,6 +351,7 @@ impl<F: FieldBuffer> Matrix<F> {
             self.rows
         );
         p.apply_inv(&mut self.map);
+        self.identity_map = false;
     }
 
     /// Physically reorders the rows to match the logical order and resets
@@ -334,6 +363,9 @@ impl<F: FieldBuffer> Matrix<F> {
     /// inverse drives the standard in-place scatter, whose side effect is to
     /// leave the map as the identity.
     pub fn compact_rows(&mut self) {
+        if self.identity_map {
+            return;
+        }
         let n = self.rows;
         invert_in_place(&mut self.map);
         for i in 0..n {
@@ -341,6 +373,95 @@ impl<F: FieldBuffer> Matrix<F> {
                 let j = self.map[i];
                 self.swap_pitched_rows(i, j);
                 self.map.swap(i, j);
+            }
+        }
+        self.identity_map = true;
+    }
+
+    /// Overwrites `dst` with the field sum of the logical rows indexed by
+    /// `rows`: `dst = sum_{r in rows} self.row(r)`.
+    ///
+    /// `dst` must hold one live row (`self.cols() * F::BYTES` bytes). When
+    /// `rows` is empty, `dst` is filled with zero bytes. Repeated indices in
+    /// `rows` are valid and contribute once per occurrence.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dst.len()` is not `self.cols() * F::BYTES` or if any index
+    /// in `rows` is out of bounds (`>= self.rows()`). All checks run before
+    /// any byte of `dst` is written.
+    #[track_caller]
+    pub fn gather_rows_into(&self, rows: &[u32], dst: &mut [u8]) {
+        self.check_gather_args("Matrix::gather_rows_into", rows, dst);
+        if rows.is_empty() {
+            dst.fill(0);
+            return;
+        }
+        dst.copy_from_slice(self.row(rows[0] as usize));
+        self.gather_rows_add_unchecked(&rows[1..], dst);
+    }
+
+    /// Accumulates the field sum of the logical rows indexed by `rows` into
+    /// `dst`: `dst += sum_{r in rows} self.row(r)`.
+    ///
+    /// `dst` must hold one live row (`self.cols() * F::BYTES` bytes). When
+    /// `rows` is empty, `dst` is left unchanged. Repeated indices in `rows`
+    /// are valid and contribute once per occurrence.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dst.len()` is not `self.cols() * F::BYTES` or if any index
+    /// in `rows` is out of bounds (`>= self.rows()`). All checks run before
+    /// any byte of `dst` is written.
+    #[track_caller]
+    pub fn gather_rows_add(&self, rows: &[u32], dst: &mut [u8]) {
+        self.check_gather_args("Matrix::gather_rows_add", rows, dst);
+        self.gather_rows_add_unchecked(rows, dst);
+    }
+
+    #[track_caller]
+    fn check_gather_args(&self, op: &str, rows: &[u32], dst: &[u8]) {
+        assert_eq!(
+            dst.len(),
+            self.live_bytes(),
+            "{op}: destination has {} bytes, expected {}",
+            dst.len(),
+            self.live_bytes()
+        );
+        for &r in rows {
+            assert!(
+                (r as usize) < self.rows,
+                "{op}: row {r} out of bounds for {} rows",
+                self.rows
+            );
+        }
+    }
+
+    fn gather_rows_add_unchecked(&self, rows: &[u32], dst: &mut [u8]) {
+        if rows.is_empty() || self.live_bytes() == 0 {
+            return;
+        }
+        for chunk in rows.chunks(32) {
+            if let &[r] = chunk {
+                fgf::ops::add_assign::<F>(dst, self.row(r as usize));
+                continue;
+            }
+            let mut offsets = [0u32; 32];
+            let mut all_fit = true;
+            for (slot, &r) in offsets.iter_mut().zip(chunk) {
+                if let Ok(offset) = u32::try_from(self.row_offset(r as usize)) {
+                    *slot = offset;
+                } else {
+                    all_fit = false;
+                    break;
+                }
+            }
+            if all_fit {
+                fgf::ops::add_gather_offsets::<F>(dst, &offsets[..chunk.len()], self.region());
+            } else {
+                for &r in chunk {
+                    fgf::ops::add_assign::<F>(dst, self.row(r as usize));
+                }
             }
         }
     }
@@ -359,7 +480,7 @@ impl<F: FieldBuffer> Matrix<F> {
             "two_live_rows: rows ({a}, {b}) out of bounds for {} rows",
             self.rows
         );
-        let (pa, pb) = (self.map[a], self.map[b]);
+        let (pa, pb) = (self.phys_row(a), self.phys_row(b));
         let (lo, hi) = if pa < pb { (pa, pb) } else { (pb, pa) };
         let pitch = self.pitch;
         let live = self.live_bytes();
@@ -463,6 +584,7 @@ impl<F: FieldBuffer> Clone for Matrix<F> {
             cols: self.cols,
             pitch: self.pitch,
             map: self.map.clone(),
+            identity_map: self.identity_map,
             field: PhantomData,
         }
     }
@@ -630,5 +752,353 @@ impl<F: FieldBuffer> fmt::Debug for ViewMut<'_, F> {
             .field("cols", &self.cols)
             .field("pitch", &self.pitch)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use fgf::binary::{Polynomial, RS};
+    use fgf::prime::{Mersenne31, Residue};
+    use fgf::{Elem, FieldBuffer, FieldElem, FiniteField};
+
+    use super::Matrix;
+
+    type Gf8Rs = FiniteField<2, 8, Polynomial<RS>>;
+    type Residue8 = FiniteField<251, 1, Residue>;
+
+    fn next_u64(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        *state >> 33
+    }
+
+    fn build_gf8(rows: usize, cols: usize, seed: u64) -> Matrix<Gf8Rs> {
+        let mut m = Matrix::<Gf8Rs>::zeros(rows, cols).unwrap();
+        let mut state = seed | 1;
+        for r in 0..rows {
+            for c in 0..cols {
+                let byte = next_u64(&mut state) as u8;
+                m.set(r, c, Elem::<Gf8Rs>::from_raw(byte));
+            }
+        }
+        m
+    }
+
+    fn build_m31(rows: usize, cols: usize, seed: u64) -> Matrix<Mersenne31> {
+        let mut m = Matrix::<Mersenne31>::zeros(rows, cols).unwrap();
+        let mut state = seed | 1;
+        for r in 0..rows {
+            for c in 0..cols {
+                let val = if (r + c).is_multiple_of(17) {
+                    0x7FFF_FFFE - ((r + c) as u32 % 7)
+                } else {
+                    next_u64(&mut state) as u32
+                };
+                m.set(r, c, Elem::<Mersenne31>::from_raw(val));
+            }
+        }
+        m
+    }
+
+    fn build_residue8(rows: usize, cols: usize, seed: u64) -> Matrix<Residue8> {
+        let mut m = Matrix::<Residue8>::zeros(rows, cols).unwrap();
+        let mut state = seed | 1;
+        for r in 0..rows {
+            for c in 0..cols {
+                let val = next_u64(&mut state);
+                m.set(r, c, Elem::<Residue8>::from_raw(val));
+            }
+        }
+        m
+    }
+
+    fn scalar_gather_ref<F: FieldBuffer>(
+        m: &Matrix<F>,
+        rows: &[u32],
+        init: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut expected = vec![0u8; m.live_bytes()];
+        for c in 0..m.cols() {
+            let start = c * F::BYTES;
+            let end = start + F::BYTES;
+            let mut acc = match init {
+                Some(bytes) => F::decode(&bytes[start..end]),
+                None => Elem::<F>::ZERO,
+            };
+            for &r in rows {
+                acc = acc.add(m.get(r as usize, c));
+            }
+            F::encode(&mut expected[start..end], acc);
+        }
+        expected
+    }
+
+    fn verify_gather_cases<F: FieldBuffer>(m: &Matrix<F>, init_row: &[u8]) {
+        assert_eq!(init_row.len(), m.live_bytes());
+        assert!(m.rows() > 0);
+
+        let n = m.rows();
+        let row_32: Vec<u32> = (0_usize..32).map(|i| (i % n) as u32).collect();
+        let row_33: Vec<u32> = (0_usize..33).map(|i| (i % n) as u32).collect();
+        let row_34: Vec<u32> = (0_usize..34).map(|i| (i % n) as u32).collect();
+        let row_35: Vec<u32> = (0_usize..35).map(|i| (i % n) as u32).collect();
+        let row_70: Vec<u32> = (0_usize..70).map(|i| ((i * 13 + 5) % n) as u32).collect();
+
+        let single_last = [(n - 1) as u32];
+        let pair = [0, (1 % n) as u32];
+        let repeated = [(1 % n) as u32, (1 % n) as u32, (2 % n) as u32];
+        let quad_repeat = [0, 0, 0, 0];
+
+        let cases: [&[u32]; 11] = [
+            &[],
+            &[0],
+            &single_last,
+            &pair,
+            &repeated,
+            &quad_repeat,
+            &row_32,
+            &row_33,
+            &row_34,
+            &row_35,
+            &row_70,
+        ];
+
+        for rows in cases {
+            let expected_into = scalar_gather_ref(m, rows, None);
+            let mut dst_into = vec![0xA5u8; m.live_bytes()];
+            m.gather_rows_into(rows, &mut dst_into);
+            if rows.is_empty() {
+                assert!(dst_into.iter().all(|&b| b == 0));
+            }
+            assert!(
+                fgf::ops::is_equal::<F>(&dst_into, &expected_into),
+                "gather_rows_into mismatch for len={} cols={}",
+                rows.len(),
+                m.cols()
+            );
+
+            let expected_add = scalar_gather_ref(m, rows, Some(init_row));
+            let mut dst_add = init_row.to_vec();
+            m.gather_rows_add(rows, &mut dst_add);
+            if rows.is_empty() {
+                assert_eq!(dst_add, init_row);
+            }
+            assert!(
+                fgf::ops::is_equal::<F>(&dst_add, &expected_add),
+                "gather_rows_add mismatch for len={} cols={}",
+                rows.len(),
+                m.cols()
+            );
+        }
+    }
+
+    #[test]
+    fn gather_rows_gf8_narrow_aligned_and_wide() {
+        for cols in [5, 32, 97] {
+            let m = build_gf8(40, cols, 0x100 + cols as u64);
+            let init = build_gf8(1, cols, 0x200 + cols as u64);
+            verify_gather_cases(&m, init.row(0));
+        }
+    }
+
+    #[test]
+    fn gather_rows_prime_fields() {
+        for cols in [5, 8, 35] {
+            let m = build_m31(40, cols, 0x300 + cols as u64);
+            let init = build_m31(1, cols, 0x400 + cols as u64);
+            verify_gather_cases(&m, init.row(0));
+
+            let r = build_residue8(40, cols, 0x500 + cols as u64);
+            let r_init = build_residue8(1, cols, 0x600 + cols as u64);
+            verify_gather_cases(&r, r_init.row(0));
+        }
+    }
+
+    #[test]
+    fn gather_rows_noncanonical_m31_zero_alias() {
+        // 0x7FFF_FFFF is an alias of 0 in Mersenne31.
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&0x7FFF_FFFF_u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&5_u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&0x7FFF_FFFE_u32.to_le_bytes());
+        let m = Matrix::<Mersenne31>::from_rows(2, 2, &raw).unwrap();
+        let init = build_m31(1, 2, 0x700);
+        verify_gather_cases(&m, init.row(0));
+    }
+
+    #[test]
+    fn gather_rows_empty_and_zero_column_matrices() {
+        let zero_rows = Matrix::<Gf8Rs>::zeros(0, 5).unwrap();
+        let mut dst = vec![0xA5u8; 5];
+        zero_rows.gather_rows_into(&[], &mut dst);
+        assert_eq!(dst, [0; 5]);
+
+        let sentinel = [0x11, 0x22, 0x33, 0x44, 0x55];
+        dst.copy_from_slice(&sentinel);
+        zero_rows.gather_rows_add(&[], &mut dst);
+        assert_eq!(dst, sentinel);
+
+        let zero_cols = Matrix::<Gf8Rs>::zeros(40, 0).unwrap();
+        let mut empty_dst = [];
+        zero_cols.gather_rows_into(&[], &mut empty_dst);
+        zero_cols.gather_rows_into(&[0], &mut empty_dst);
+        zero_cols.gather_rows_into(&[0, 1, 2], &mut empty_dst);
+        zero_cols.gather_rows_add(&[], &mut empty_dst);
+        zero_cols.gather_rows_add(&[0, 1, 2], &mut empty_dst);
+
+        let empty_both = Matrix::<Mersenne31>::zeros(0, 0).unwrap();
+        empty_both.gather_rows_into(&[], &mut empty_dst);
+        empty_both.gather_rows_add(&[], &mut empty_dst);
+    }
+
+    #[test]
+    fn gather_rows_after_swap_rows_and_compact_rows() {
+        let mut gf8 = build_gf8(40, 97, 0x801);
+        let gf8_orig = gf8.clone();
+        let gf8_init = build_gf8(1, 97, 0x802);
+
+        let mut m31 = build_m31(40, 35, 0x901);
+        let m31_orig = m31.clone();
+        let m31_init = build_m31(1, 35, 0x902);
+
+        for (a, b) in [(0, 39), (1, 17), (5, 34), (1, 33)] {
+            gf8.swap_rows(a, b);
+            m31.swap_rows(a, b);
+        }
+
+        verify_gather_cases(&gf8, gf8_init.row(0));
+        verify_gather_cases(&m31, m31_init.row(0));
+
+        // Logical rows [0, 1, 34] correspond to original rows [39, 33, 5] after the swaps above.
+        let mut expected_gf8 = vec![0u8; gf8.live_bytes()];
+        gf8_orig.gather_rows_into(&[39, 33, 5], &mut expected_gf8);
+        let mut actual_gf8 = vec![0u8; gf8.live_bytes()];
+        gf8.gather_rows_into(&[0, 1, 34], &mut actual_gf8);
+        assert_eq!(actual_gf8, expected_gf8);
+
+        let mut expected_m31 = vec![0u8; m31.live_bytes()];
+        m31_orig.gather_rows_into(&[39, 33, 5], &mut expected_m31);
+        let mut actual_m31 = vec![0u8; m31.live_bytes()];
+        m31.gather_rows_into(&[0, 1, 34], &mut actual_m31);
+        assert!(fgf::ops::is_equal::<Mersenne31>(&actual_m31, &expected_m31));
+
+        gf8.compact_rows();
+        m31.compact_rows();
+
+        verify_gather_cases(&gf8, gf8_init.row(0));
+        verify_gather_cases(&m31, m31_init.row(0));
+
+        gf8.gather_rows_into(&[0, 1, 34], &mut actual_gf8);
+        assert_eq!(actual_gf8, expected_gf8);
+        m31.gather_rows_into(&[0, 1, 34], &mut actual_m31);
+        assert!(fgf::ops::is_equal::<Mersenne31>(&actual_m31, &expected_m31));
+    }
+
+    #[test]
+    #[should_panic(expected = "Matrix::gather_rows_into: destination has 2 bytes, expected 3")]
+    fn gather_rows_into_panics_on_bad_dst_len() {
+        let m = build_gf8(3, 3, 0xA01);
+        let mut dst = [0u8; 2];
+        m.gather_rows_into(&[], &mut dst);
+    }
+
+    #[test]
+    #[should_panic(expected = "Matrix::gather_rows_into: row 3 out of bounds for 3 rows")]
+    fn gather_rows_into_panics_on_oob_row() {
+        let m = build_gf8(3, 3, 0xA02);
+        let mut dst = [0u8; 3];
+        m.gather_rows_into(&[0, 3], &mut dst);
+    }
+
+    #[test]
+    #[should_panic(expected = "Matrix::gather_rows_into: row 3 out of bounds for 3 rows")]
+    fn gather_rows_into_panics_on_oob_row_zero_cols() {
+        let m = Matrix::<Gf8Rs>::zeros(3, 0).unwrap();
+        let mut dst = [];
+        m.gather_rows_into(&[3], &mut dst);
+    }
+
+    #[test]
+    #[should_panic(expected = "Matrix::gather_rows_add: destination has 4 bytes, expected 3")]
+    fn gather_rows_add_panics_on_bad_dst_len() {
+        let m = build_gf8(3, 3, 0xB01);
+        let mut dst = [0u8; 4];
+        m.gather_rows_add(&[0], &mut dst);
+    }
+
+    #[test]
+    #[should_panic(expected = "Matrix::gather_rows_add: row 3 out of bounds for 3 rows")]
+    fn gather_rows_add_panics_on_oob_row() {
+        let m = build_gf8(3, 3, 0xB02);
+        let mut dst = [0u8; 3];
+        m.gather_rows_add(&[0, 3], &mut dst);
+    }
+
+    #[test]
+    #[should_panic(expected = "Matrix::gather_rows_add: row 0 out of bounds for 0 rows")]
+    fn gather_rows_add_panics_on_empty_matrix_oob() {
+        let m = Matrix::<Mersenne31>::zeros(0, 2).unwrap();
+        let mut dst = [0u8; 8];
+        m.gather_rows_add(&[0], &mut dst);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn gather_rows_panics_before_writing_dst() {
+        use alloc::string::String;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        fn assert_panic_untouched(
+            expected_msg: &str,
+            dst: &mut [u8],
+            sentinel: &[u8],
+            f: impl FnOnce(&mut [u8]),
+        ) {
+            let err = catch_unwind(AssertUnwindSafe(|| f(dst))).expect_err("expected panic");
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                msg.contains(expected_msg),
+                "expected panic containing {expected_msg:?}, got {msg:?}"
+            );
+            assert_eq!(dst, sentinel, "destination mutated before panic");
+        }
+
+        let gf8 = build_gf8(4, 5, 0xC01);
+        let sentinel_5 = [0xA5, 0x5A, 0x3C, 0xC3, 0x7E];
+        let mut dst_5 = sentinel_5;
+        assert_panic_untouched("Matrix::gather_rows_into", &mut dst_5, &sentinel_5, |buf| {
+            gf8.gather_rows_into(&[0, 1, 4], buf);
+        });
+        assert_panic_untouched("Matrix::gather_rows_add", &mut dst_5, &sentinel_5, |buf| {
+            gf8.gather_rows_add(&[0, 1, 4], buf);
+        });
+
+        let sentinel_4 = [0x12, 0x34, 0x56, 0x78];
+        let mut dst_4 = sentinel_4;
+        assert_panic_untouched("Matrix::gather_rows_into", &mut dst_4, &sentinel_4, |buf| {
+            gf8.gather_rows_into(&[0], buf);
+        });
+        assert_panic_untouched("Matrix::gather_rows_add", &mut dst_4, &sentinel_4, |buf| {
+            gf8.gather_rows_add(&[0], buf);
+        });
+
+        let m31 = build_m31(3, 2, 0xC02);
+        let sentinel_8 = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+        let mut dst_8 = sentinel_8;
+        assert_panic_untouched("Matrix::gather_rows_into", &mut dst_8, &sentinel_8, |buf| {
+            m31.gather_rows_into(&[0, 2, 3], buf);
+        });
+        assert_panic_untouched("Matrix::gather_rows_add", &mut dst_8, &sentinel_8, |buf| {
+            m31.gather_rows_add(&[0, 2, 3], buf);
+        });
     }
 }

@@ -39,10 +39,10 @@ module set below is closed for 2.x:
 | Module | Holds |
 | --- | --- |
 | `gfm` | Cross-domain errors only: `CapacityError`, `InconsistentError`, `SingularError` (`src/error.rs` is private) |
-| `gfm::dense` | Packed field-element matrices, views, permutations, `Ple`, `SolveScratch`, `SmallMatrix`, `mul_into`, `mul_add`, `solve_lower_unit_assign`, `solve_upper_assign` |
+| `gfm::dense` | Packed field-element matrices (`Matrix::{gather_rows_into, gather_rows_add}`), views, permutations, `Ple`, `SolveScratch`, `SmallMatrix`, `mul_into`, `mul_add`, `solve_lower_unit_assign`, `solve_upper_assign` |
 | `gfm::bits` | Bit-packed GF(2) `BitMatrix`, `Ple`, `PleScratch`, `SolveScratch` |
 | `gfm::incremental` | Streaming `Echelon`, `EchelonMode`, `Innovation`, `RetainedRow` |
-| `gfm::hybrid` | Sparse-to-dense `Hybrid`, `Solution`, `SparseEquation`, `SparseEquationSource` |
+| `gfm::hybrid` | Sparse-to-dense `Hybrid`, `HybridPlan`, `HybridPlanScratch`, `Solution`, `SparseEquation`, `SparseEquationSource` |
 | `gfm::internals` | Feature-gated, visibility-only (`internals = []`), no stability promise: inspection traits and `SolveStats` |
 
 **Placement rules (first match):**
@@ -68,13 +68,13 @@ Changing any row is a breaking API change:
 | --- | --- |
 | `SmallMatrix<F, K>` order bound `K <= 64` (`ORDER_WITHIN_BOUND`, evaluated on construction) | `E1` (const assert) |
 | Type-dependent runtime construction checks | `E2` (none) |
-| Index/row/view bounds (`Matrix`, `ViewMut`, `BitMatrix`, `SmallMatrix`, `Echelon`, `RetainedRow`, `Solution`) | `E3` (runtime panic) |
+| Index/row/view/gather bounds (`Matrix`, `Matrix::gather_rows_{into,add}`, `ViewMut`, `BitMatrix`, `SmallMatrix`, `Echelon`, `RetainedRow`, `Solution`, `Solution::gather_rows_{into,add}`) | `E3` (runtime panic) |
 | Packed byte length in `Matrix::from_rows` / `BitMatrix::from_rows` | `E3` (runtime panic) |
 | Permutation lengths & indices (`Perm`, `apply_row_perm`, `apply_row_perm_inv`) | `E3` (runtime panic) |
 | Output shapes in `Ple::*`, `mul_into`, `mul_add`, `solve_lower_unit_assign`, `solve_upper_assign` (full zero-diagonal check before write) | `E3` (runtime panic) |
-| `Hybrid` limits (`> u32::MAX` cols/rows, payload width, inactive sets, malformed equations, output/workspace geometry) | `E3` (runtime panic) |
+| `Hybrid` & `HybridPlan` limits (`> u32::MAX` cols/rows, payload width, inactive sets, malformed equations, output/workspace/gather geometry, `is_determined` bounds) | `E3` (runtime panic) |
 | Unrepresentable matrix/echelon geometry | `E4` (`Result<_, CapacityError>`) |
-| Inconsistent linear system (`Ple::solve_into`, `Hybrid::{solve, solve_into, resolve_into}`) | `E4` (`Result<_, InconsistentError>`) |
+| Inconsistent linear system (`Ple::solve_into`, `Hybrid::{solve, solve_into, resolve_into}`, `HybridPlan::{solve_into, solve_rows_into}`) | `E4` (`Result<_, InconsistentError>`) |
 | Rank-deficient square matrix (`Ple::inverse_into`, `SmallMatrix::solve_into`) | `E4` (`Result<_, SingularError>`) |
 | Absorbed equation verdict (`Echelon::absorb`, `absorb_unit`) | `E4` (`Innovation`) |
 

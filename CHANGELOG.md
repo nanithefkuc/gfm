@@ -6,6 +6,41 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Matrix::gather_rows_into` and `Matrix::gather_rows_add` (`gfm::dense`) and
+  `Solution::gather_rows_into` and `Solution::gather_rows_add` (`gfm::hybrid`)
+  for summing selected rows through `fgf::ops::add_gather_offsets` with
+  pre-write `E3` validation. [#62](https://github.com/nanithefkuc/gfm/issues/62).
+- `Hybrid::reserve` to pre-size equation, payload, and deferral buffers ahead
+  of batch equation pushes. [#65](https://github.com/nanithefkuc/gfm/issues/65).
+- `HybridPlan`, `HybridPlanScratch`, and `Hybrid::compile_plan` (`gfm::hybrid`)
+  to compile payload-independent coefficient analyses into an immutable,
+  `Send + Sync`, symbol-length-independent plan executable via
+  `HybridPlan::solve_into` and `HybridPlan::solve_rows_into`.
+  [#60](https://github.com/nanithefkuc/gfm/issues/60).
+
+### Changed
+
+- Replaced per-row `Vec` allocations in `Hybrid` with flat CSR `InputStore`
+  storage, inline `SmallCols` / `SmallWords` working rows, incremental
+  union-find / lazy-heap `Components` tie-breaking, and binary-first dense
+  residual assembly with single-pass sparse view population, eliminating
+  per-row freeze binary searches, intermediate unzip allocations, and
+  redundant solution zero-fills.
+  [#59](https://github.com/nanithefkuc/gfm/issues/59),
+  [#61](https://github.com/nanithefkuc/gfm/issues/61),
+  [#64](https://github.com/nanithefkuc/gfm/issues/64),
+  [#65](https://github.com/nanithefkuc/gfm/issues/65).
+- Updated `Hybrid` deferred-row release to substitute original pivot equations
+  in reverse pivot order with adaptive 16/64-lane masking and
+  `fgf::ops::mul_add_matrix` RHS replay, replaced `SmallMatrix` dense-block
+  dispatch in `Hybrid` with compiled sparse `L`/`U` factors, and switched
+  back-substitution and kernel lifting to forward original-row evaluation.
+  [#58](https://github.com/nanithefkuc/gfm/issues/58),
+  [#63](https://github.com/nanithefkuc/gfm/issues/63),
+  [#64](https://github.com/nanithefkuc/gfm/issues/64).
+
 ## [2.2.4] - 2026-12-16
 
 ### Changed
