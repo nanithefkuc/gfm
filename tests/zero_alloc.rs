@@ -371,6 +371,57 @@ fn wave2_gather_resolve_and_plan_do_not_allocate() {
 }
 
 #[test]
+fn wide_spill_hybrid_solve_does_not_allocate_in_steady_state() {
+    let _ = fgf::backend_for::<Gf8B>();
+
+    let active = 24usize;
+    let inactive = 140usize;
+    let cols = active + inactive;
+    let sym = 16usize;
+    let initial: Vec<u32> = (active as u32..cols as u32).collect();
+    let mut hybrid = Hybrid::<Gf8B>::with_initial_inactive(cols, sym, &initial);
+    let zero = vec![0u8; sym];
+
+    for c in 0..active as u32 {
+        hybrid.push_binary_row(&[c, (active + 128 + (c as usize % 12)) as u32], &zero);
+    }
+    // Wide rows (> 8 active cols) spilling `SmallCols` and `SmallWords`.
+    for r in 0..8usize {
+        let mut sup: Vec<u32> = (r..r + 12).map(|c| c as u32).collect();
+        sup.push((active + 130 + r) as u32);
+        hybrid.push_binary_row(&sup, &zero);
+    }
+    // 20 deferred rows exercising deferred release in steady state.
+    for d in 0..20usize {
+        let sup = vec![(d % active) as u32, (active + d) as u32];
+        let coeffs = vec![Elem::<Gf8B>::from_raw(3), Elem::<Gf8B>::from_raw(5)];
+        hybrid.push_deferred_field_row(&sup, &coeffs, &zero);
+    }
+    for d in 20..inactive {
+        hybrid.push_binary_row(&[(active + d) as u32], &zero);
+    }
+
+    let mut values = Matrix::<Gf8B>::zeros(cols, sym).unwrap();
+    let mut determined = vec![false; cols];
+    // Warm up retained spill capacities and scratch buffers.
+    assert_eq!(
+        hybrid.solve_into(&mut values, &mut determined).unwrap(),
+        cols
+    );
+
+    let start = alloc_count();
+    assert_eq!(
+        black_box(hybrid.solve_into(&mut values, &mut determined).unwrap()),
+        cols
+    );
+    assert_eq!(
+        alloc_count() - start,
+        0,
+        "steady-state wide spill hybrid solve allocated",
+    );
+}
+
+#[test]
 fn occupied_units_do_not_allocate_after_advancing() {
     use gfm::incremental::Innovation;
 
@@ -393,4 +444,106 @@ fn occupied_units_do_not_allocate_after_advancing() {
         assert_eq!(dependent, Innovation::Dependent);
         assert_eq!(allocated, 0, "{mode:?}");
     }
+}
+
+#[test]
+fn redecompose_rect_bits_redecompose_and_level3_queries_do_not_allocate() {
+    let _ = fgf::backend_for::<Gf8B>();
+
+    // 1. bits::Ple::redecompose in Plain mode (37 × 100).
+    let (p_rows, p_cols) = (37usize, 100usize);
+    let mut b_plain_mat = BitMatrix::zeros(p_rows, p_cols).unwrap();
+    for r in 0..p_rows {
+        for c in 0..p_cols {
+            b_plain_mat.set(r, c, (r * 13 + c * 7).is_multiple_of(5) || r == c);
+        }
+    }
+    let mut b_scratch = BitPleScratch::new();
+    let mut b_plain_ple =
+        BitPle::decompose(BitMatrix::zeros(p_rows, p_cols).unwrap(), &mut b_scratch);
+    b_plain_ple.redecompose(&b_plain_mat, &mut b_scratch);
+
+    // 2. bits::Ple::redecompose in multi-stripe M4RI mode (200 × 1100).
+    let (m_rows, m_cols) = (200usize, 1100usize);
+    let mut b_m4ri_mat = BitMatrix::zeros(m_rows, m_cols).unwrap();
+    for r in 0..m_rows {
+        b_m4ri_mat.set(r, r, true);
+        b_m4ri_mat.set(r, (r * 17 + 11) % m_cols, true);
+        b_m4ri_mat.set(r, (r * 29 + 1025) % m_cols, true);
+    }
+    let mut b_m4ri_ple =
+        BitPle::decompose(BitMatrix::zeros(m_rows, m_cols).unwrap(), &mut b_scratch);
+    b_m4ri_ple.redecompose(&b_m4ri_mat, &mut b_scratch);
+
+    let start = alloc_count();
+    b_plain_ple.redecompose(&b_plain_mat, &mut b_scratch);
+    b_m4ri_ple.redecompose(&b_m4ri_mat, &mut b_scratch);
+    assert_eq!(
+        alloc_count() - start,
+        0,
+        "bits::Ple::redecompose allocated in steady state"
+    );
+
+    // 3. dense::Ple::redecompose_rect + right_kernel_column_into.
+    // Warm `Ple` on an all-zero backing matrix to ensure `MatrixWork` is
+    // preallocated even before the first nonzero panel runs.
+    let (cap_r, cap_c) = (96usize, 96usize);
+    let mut full = Matrix::<Gf8B>::zeros(cap_r, cap_c).unwrap();
+    for r in 0..cap_r {
+        full.row_mut(r)
+            .copy_from_slice(&noise(cap_c, 0xD100 + r as u64));
+    }
+    // Zero last two columns in the active 64 × 66 window so nullity >= 2.
+    let mut rect_src = full.clone();
+    for r in 0..64 {
+        rect_src.set(r, 64, Elem::<Gf8B>::ZERO);
+        rect_src.set(r, 65, Elem::<Gf8B>::ZERO);
+    }
+    let mut ple = Ple::decompose(Matrix::<Gf8B>::zeros(cap_r, cap_c).unwrap());
+    let mut kcol = vec![Elem::<Gf8B>::ZERO; 66];
+
+    // 4. Level-3 inverse_into and solve_into above TRSM_BLOCK (n = 40).
+    let n = 40usize;
+    let mut inv_src = Matrix::<Gf8B>::zeros(n, n).unwrap();
+    for r in 0..n {
+        inv_src.set(r, r, Elem::<Gf8B>::ONE);
+        for c in (r + 1)..n {
+            if (r + c).is_multiple_of(3) {
+                inv_src.set(
+                    r,
+                    c,
+                    Elem::<Gf8B>::from_raw(((r * 5 + c * 3) % 255 + 1) as u8),
+                );
+            }
+        }
+        for c in 0..r {
+            if (r * 2 + c).is_multiple_of(5) {
+                inv_src.set(r, c, Elem::<Gf8B>::from_raw(((r + c * 7) % 255 + 1) as u8));
+            }
+        }
+    }
+    let big_ple = Ple::decompose(inv_src);
+    assert_eq!(big_ple.rank(), n);
+    let mut big_inv = Matrix::<Gf8B>::zeros(n, n).unwrap();
+    let big_rhs = Matrix::<Gf8B>::from_rows(n, 4, &noise(n * 4, 0xE222)).unwrap();
+    let mut big_sol = Matrix::<Gf8B>::zeros(n, 4).unwrap();
+    let mut big_scratch = SolveScratch::<Gf8B>::new();
+    big_ple
+        .solve_into(&big_rhs, &mut big_sol, &mut big_scratch)
+        .unwrap();
+
+    let start = alloc_count();
+    ple.redecompose_rect(&rect_src, 64, 66);
+    ple.right_kernel_column_into(0, &mut kcol);
+    big_ple.inverse_into(&mut big_inv).unwrap();
+    big_ple
+        .solve_into(&big_rhs, &mut big_sol, &mut big_scratch)
+        .unwrap();
+    assert_eq!(
+        alloc_count() - start,
+        0,
+        "redecompose_rect, right_kernel_column_into, or Level-3 solve/inverse allocated"
+    );
+    black_box(kcol);
+    black_box(ple.rank());
 }

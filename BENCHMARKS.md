@@ -1,26 +1,26 @@
 # Benchmarks
 
-Public API timings. Two campaigns are recorded: the current 2026-11-29
-`gfm` 2.0.0 / `fgf` 4.1.0 campaign and the 2026-09-20 `gfm` 1.0.0 / `fgf`
+Public API timings. Two campaigns are recorded: the current 2026-12-20
+`gfm` 2.3.0 / `fgf` 4.5.0 campaign and the 2026-09-20 `gfm` 1.0.0 / `fgf`
 1.1.1 campaign retained for its low-rank dense and computer-algebra
 comparisons. Paired cells are independent per-host measurements, written
-`Lunar Lake/Tiger Lake`, not paired ratios. `-` means unavailable.
+`Golden Cove/Willow Cove`, not paired ratios. `-` means unavailable.
 
-## Environment (2026-11-29, `fgf` 4.1.0)
+## Environment (2026-12-20, `fgf` 4.5.0)
 
 | Host | CPU | Operating system | Rust | Pinned CPU |
 | --- | --- | --- | --- | --- |
-| Lunar Lake | Intel Core Ultra 7 258V | Arch Linux, Linux 7.3.6-arch1-1 | 1.99.1 (58cf8f9c3 2026-10-13) | 3, `taskset -c 3`, not isolated |
-| Tiger Lake | Intel Core i5-1135G7 | Arch Linux, Linux 7.2.7-arch1-1 | 1.98.1 (48a229cea 2026-09-01) | 3, `nosmt` + `isolcpus=3`, locked 3.0 GHz |
+| Golden Cove | Intel Core i7-12700K | CachyOS, Linux 7.2.6-1-cachyos | 1.100.1 (20ddd0171 2026-11-25) | 8, `ETALE_CORE=8`, isolated |
+| Willow Cove | Intel Core i5-1135G7 | Arch Linux, Linux 7.2.7-arch1-1 | 1.100.1 (20ddd0171 2026-11-25) | 3, `ETALE_CORE=3`, isolated |
 
 | Setting | Value |
 | --- | --- |
-| Crate | `gfm` 2.0.0 at `6f1ebc1` on `v2/tuning`, `fgf = "=4.1.0"` |
+| Crate | `gfm` 2.3.0 working tree on `perf/v2.3-arena-and-level3` (based on `f9812d0`), `fgf = "4.5.0"` |
 | Dependencies | Criterion 0.8.2, Rayon 1.12.0 |
-| Build | `--all-features`, thin LTO, one codegen unit, no custom `RUSTFLAGS` |
-| Serial threads | `RAYON_NUM_THREADS=1`, pinned to CPU 3 on both hosts |
-| Resolved field backend | `V3GfniCrypto` on Lunar Lake; `V4x` on Tiger Lake (both for `gf8b`, `gf8d`, `gf16`, `gf32`, `gf64`) |
-| Aggregation | Median of 3 per-run Criterion medians (`pub-1`..`pub-3`) for `hybrid`, `dense_ple_full_rank_*`, `bits_ple`, and `small_matrix_*`; one Criterion run (10 samples) for `rfc_scale` |
+| Build | `--all-features` on Willow Cove (all suites) and on Golden Cove `tuning_pub` / `rfc_scale` deferred; `--features internals` on Golden Cove `hybrid` and `rfc_scale` (`lt_only`, `lt_hdpc_eager`); thin LTO, one codegen unit, no custom `RUSTFLAGS` |
+| Serial threads | `RAYON_NUM_THREADS=1`, `setarch -R`, pinned to `ETALE_CORE` |
+| Resolved field backend | `V3GfniCrypto` on Golden Cove; `V4x` on Willow Cove (both for `gf8b`, `gf8d`, `gf16`, `gf32`, `gf64`) |
+| Aggregation | Median of 3 interleaved ABBA paired Criterion medians for `hybrid`, `dense_ple_full_rank_*`, `bits_ple`, and `small_matrix_*`; one interleaved AB Criterion run (10 samples) for `rfc_scale` |
 | Precision | Three significant figures |
 
 ## Hybrid versus dense solve
@@ -30,25 +30,25 @@ coefficients, zero right-hand side.
 
 | Field | `Hybrid::solve_into` (ms) | `Ple::decompose` + `Ple::solve_into` (ms) |
 | --- | --- | --- |
-| `Gf8B` | 0.431/0.631 | 10.3/12.1 |
-| `Gf8D` | 0.423/0.612 | 10.1/12.1 |
+| `Gf8B` | 0.456/0.793 | 5.18/7.12 |
+| `Gf8D` | 0.456/0.739 | 5.23/6.97 |
 
 Hybrid reuses populated state and output buffers. The dense arm includes
 matrix cloning and a fresh decomposition, reusing output and scratch.
 
 ## Dense decomposition
 
-### Full-rank (2026-11-29)
+### Full-rank (2026-12-20)
 
 Square matrices, including input cloning and result drop. Each fixture is a
 verified full-rank unit-lower times unit-upper product.
 
 | Order | `Gf8B` (µs) | `Gf8D` (µs) | `Gf16` (µs) |
 | --- | --- | --- | --- |
-| 128 | 212/357 | 215/352 | 408/478 |
-| 256 | 992/1570 | 1010/1560 | 1840/2230 |
-| 512 | 4560/6510 | 4820/6460 | 8340/9620 |
-| 1024 | 23200/27700 | 23600/27900 | 43100/47500 |
+| 128 | 110/219 | 111/224 | 203/356 |
+| 256 | 463/920 | 467/938 | 892/1510 |
+| 512 | 2280/4290 | 2240/4410 | 5390/8910 |
+| 1024 | 10200/17900 | 10100/18500 | 26200/40200 |
 
 ### Low-rank (2026-09-20, historical)
 
@@ -71,31 +71,30 @@ of the input and is not constrained.
 
 | Order | Time (µs) |
 | --- | --- |
-| 64 | 18.1/28.7 |
-| 128 | 78.4/144 |
-| 192 | 241/366 |
-| 224 | 340/495 |
-| 256 | 469/639 |
-| 512 | 1860/2400 |
-| 1024 | 7400/9400 |
+| 64 | 10.4/22.2 |
+| 128 | 57.5/111 |
+| 192 | 138/245 |
+| 224 | 185/328 |
+| 256 | 234/414 |
+| 512 | 918/1600 |
+| 1024 | 3420/6180 |
 
 ## Small-matrix solve
 
 Full-rank square coefficients, 1024 right-hand-side columns. Each call
 includes preparation — `SmallMatrix::from_matrix` or `Ple::decompose` — and
 the solve; outputs are preallocated and `SolveScratch` is reused. `SmallMatrix`
-and the `Hybrid` compact-block path apply only to the measured octet
-presentations (`Gf8B`, `Gf8D`).
+applies only to the measured octet presentations (`Gf8B`, `Gf8D`).
 
 | Order | `Gf8B` `SmallMatrix` (µs) | `Gf8B` `Ple` (µs) | `Gf8D` `SmallMatrix` (µs) | `Gf8D` `Ple` (µs) |
 | --- | --- | --- | --- | --- |
-| 4 | 0.319/0.474 | 0.540/0.803 | 0.333/0.482 | 0.551/0.800 |
-| 8 | 1.44/2.04 | 1.96/2.81 | 1.46/2.04 | 2.00/2.83 |
-| 16 | 6.38/9.25 | 8.32/11.8 | 6.49/9.15 | 8.28/11.8 |
-| 24 | 14.4/20.3 | 17.8/24.6 | 14.4/19.8 | 17.8/24.5 |
-| 32 | 26.0/35.9 | 32.0/43.7 | 26.0/35.9 | 32.2/44.1 |
-| 48 | 59.0/83.6 | 72.4/97.7 | 59.5/82.9 | 72.0/97.8 |
-| 64 | 109/149 | 131/175 | 111/153 | 132/176 |
+| 4 | 0.258/0.473 | 0.413/0.784 | 0.241/0.478 | 0.389/0.786 |
+| 8 | 1.16/2.10 | 1.50/2.80 | 1.10/2.11 | 1.42/2.80 |
+| 16 | 5.17/9.17 | 6.37/11.6 | 4.82/9.24 | 6.00/11.7 |
+| 24 | 11.4/20.0 | 11.9/20.6 | 10.6/20.1 | 11.5/21.0 |
+| 32 | 21.0/36.9 | 21.2/36.9 | 19.5/37.2 | 20.6/37.4 |
+| 48 | 46.3/81.9 | 43.2/73.1 | 43.2/83.0 | 42.5/73.7 |
+| 64 | 82.1/152 | 76.5/126 | 78.7/150 | 74.9/127 |
 
 ## Hybrid scale (`rfc_scale`)
 
@@ -107,35 +106,34 @@ RFC 6330 codec measurements.
 
 | Rows supplied | Columns | HDPC rows | `Gf8B` (ms) | `Gf8D` (ms) |
 | --- | --- | --- | --- | --- |
-| LT only | 1000 | 0 | 0.240/0.344 | 0.256/0.351 |
-| LT only | 5000 | 0 | 1.59/2.35 | 1.69/2.30 |
-| LT only | 10000 | 0 | 3.87/5.84 | 4.04/5.75 |
-| LT only | 20000 | 0 | 8.81/15.0 | 9.24/14.9 |
-| Eager HDPC | 500 | 33 | 7.10/11.9 | 7.17/12.0 |
-| Eager HDPC | 1000 | 58 | 41.5/64.4 | 42.8/68.8 |
-| Eager HDPC | 2000 | 108 | 287/443 | 298/476 |
-| Eager HDPC | 4000 | 208 | 2200/3340 | 2230/3590 |
-| Deferred HDPC | 500 | 33 | 0.382/0.670 | 0.388/0.665 |
-| Deferred HDPC | 1000 | 58 | 1.01/2.05 | 1.06/2.12 |
-| Deferred HDPC | 2000 | 108 | 3.53/7.12 | 3.54/7.18 |
-| Deferred HDPC | 4000 | 208 | 13.1/26.5 | 13.8/26.4 |
-| Deferred HDPC | 20000 | 1008 | 314/641 | 314/590 |
-| Deferred HDPC | 56403 | 108 | 137/278 | 138/256 |
-| Deferred HDPC | 56403 | 2828 | 2620/5340 | 2670/5340 |
+| LT only | 1000 | 0 | 0.236/0.416 | 0.238/0.409 |
+| LT only | 5000 | 0 | 1.46/2.65 | 1.37/2.47 |
+| LT only | 10000 | 0 | 3.78/6.53 | 3.63/6.16 |
+| LT only | 20000 | 0 | 8.82/17.2 | 8.51/16.5 |
+| Eager HDPC | 500 | 33 | 6.27/12.3 | 6.03/12.3 |
+| Eager HDPC | 1000 | 58 | 34.0/67.2 | 33.3/67.2 |
+| Eager HDPC | 2000 | 108 | 243/477 | 234/475 |
+| Eager HDPC | 4000 | 208 | 2020/3600 | 2000/3600 |
+| Deferred HDPC | 500 | 33 | 0.254/0.433 | 0.251/0.430 |
+| Deferred HDPC | 1000 | 58 | 0.548/1.12 | 0.540/1.09 |
+| Deferred HDPC | 2000 | 108 | 1.66/3.40 | 1.60/3.37 |
+| Deferred HDPC | 4000 | 208 | 5.27/11.1 | 5.07/11.2 |
+| Deferred HDPC | 20000 | 1008 | 127/281 | 126/278 |
+| Deferred HDPC | 56403 | 108 | 81.0/177 | 79.7/174 |
+| Deferred HDPC | 56403 | 2828 | 1050/2300 | 1010/2250 |
 
 The 56403/108 row is the `lt_hdpc_deferred_b108` case, a fixed 108-row band;
 the 56403/2828 row is the shaped `8 + columns / 20` band.
 
-## Retained algorithm selections (2026-11-29, `fgf` 4.1.0)
+## Retained algorithm selections (2026-12-20, `fgf` 4.5.0)
 
 | Selection | Location | Kind | Retained value |
 | --- | --- | --- | --- |
-| `panel_width` | `src/blocking.rs` | tuned geometry | 64 for order `<= 128` on `V3GfniCrypto` and `V4x` for `Gf8B`, `Gf8D`, `Gf16`; 1 otherwise |
+| `panel_width` | `src/blocking.rs` | tuned geometry | `BINARY_BLOCK_MIN_ORDER = 257`: `1` (single-pass unblocked) for order `< 257` and for unit characteristic-2 `{0, 1}` matrices; for order `>= 257`, `64`/`32` (`Gf8B`, `Gf8D`) and `32`/`16` (`Gf16`) on (`V4x`, `V3GfniCrypto`) / (`V3`, `V2`) respectively; `32` for `Mersenne31`/`Goldilocks` and `F::BYTES >= 4` with order `>= WIDE_BLOCK_MIN_ORDER` (32) on `V3`+ |
 | `M4RI_CROSSOVER` | `src/bits/ple.rs` | algorithm crossover | 192 |
 | `SLAB_WIDTH` | `src/bits/ple.rs` | tuned geometry | 8, held fixed in the `M4RI_CROSSOVER` sweep; no width sweep recorded |
-| `SmallMatrix` and `Hybrid::use_small` | `src/dense/small.rs`, `src/hybrid/solve.rs` | algorithm crossover | `K <= 64`, measured octet presentations only |
+| `SmallMatrix` | `src/dense/small.rs` | algorithm crossover | `K <= 64`, measured octet presentations only (`Hybrid` uses compiled sparse `L`/`U` factors) |
 | `PAR_MIN_BYTES` | `src/row_ops.rs` | algorithm crossover | 2 MiB |
-| `RELEASE_LANES` | `src/hybrid/solve.rs` | fixed structural bound | 64, the `u64` bitmask width; not a measured crossover |
 | `STACK_GATHER` | `src/incremental/echelon.rs` | fixed structural bound | 64, the stack buffer capacity; not a measured crossover |
 
 The internal tuning-twin sweeps behind these selections — `benches/tuning.rs`
@@ -143,12 +141,12 @@ The internal tuning-twin sweeps behind these selections — `benches/tuning.rs`
 this public record by policy; their reproduction commands appear under
 [Reproduction](#reproduction).
 
-### `SmallMatrix` and `Hybrid::use_small`
+### `SmallMatrix`
 
 The `SmallMatrix` versus `Ple` table above covers orders 4 through 64 for
-both measured octet presentations on both hosts. The compact path is
-restricted to `K <= 64` and `is_measured_octet::<F>()`; every other
-presentation takes the general decomposition.
+both measured octet presentations on both hosts. `SmallMatrix` is restricted
+to `K <= 64` and `is_measured_octet::<F>()`; every other presentation takes
+the general decomposition.
 
 ## Rank against computer-algebra libraries (2026-09-20)
 
@@ -214,9 +212,9 @@ The measured tree is a working snapshot rather than a release commit, and
 | `Echelon` | Incremental row insertion | - |
 
 `bits::Ple::decompose` and dense `Ple::decompose` for `Gf8B`, `Gf8D`, and
-`Gf16` are covered above. `SmallMatrix` and the `Hybrid` compact-block path
-are measured only for `Gf8B` and `Gf8D`. The benchmark targets carry no
-public-path cases for the remaining operations.
+`Gf16` are covered above. `SmallMatrix` is measured only for `Gf8B` and
+`Gf8D`. The benchmark targets carry no public-path cases for the remaining
+operations.
 
 ## Reproduction
 

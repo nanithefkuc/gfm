@@ -720,3 +720,91 @@ fn inconsistent_row_maps_to_the_original_row() {
     assert_eq!(err.row, 0);
     assert!(out.get(0, 0) && out.get(1, 0));
 }
+
+#[test]
+fn redecompose_matches_fresh_across_plain_and_multistripe_m4ri() {
+    let mut scratch = PleScratch::new();
+    for (m, n, rank) in [
+        (0, 0, 0),
+        (13, 17, 9),
+        (64, 64, 64),
+        (200, 1153, 147),
+        (205, 1027, 199),
+    ] {
+        let a1 = naive_with_rank(m, n, rank.min(m).min(n), 0xB670 ^ ((m << 8 | n) as u64));
+        let a2 = naive_with_rank(
+            m,
+            n,
+            (rank / 2).min(m).min(n),
+            0xB671 ^ ((m << 8 | n) as u64),
+        );
+        let mut reused = Ple::decompose(bit_matrix(&a1, n), &mut scratch);
+        let bm2 = bit_matrix(&a2, n);
+        reused.redecompose(&bm2, &mut scratch);
+        let fresh = Ple::decompose(bm2, &mut PleScratch::new());
+
+        assert_eq!(reused.rank(), fresh.rank(), "rank at ({m},{n})");
+        assert_eq!(reused.pivot_rows(), fresh.pivot_rows());
+        assert_eq!(reused.col_rank_profile(), fresh.col_rank_profile());
+        assert_eq!(naive_of(reused.lu()), naive_of(fresh.lu()));
+
+        let mut p_r: Vec<usize> = (0..m).collect();
+        let mut p_f = p_r.clone();
+        reused.p().apply(&mut p_r);
+        fresh.p().apply(&mut p_f);
+        assert_eq!(p_r, p_f);
+
+        let mut q_r: Vec<usize> = (0..n).collect();
+        let mut q_f = q_r.clone();
+        reused.q().apply(&mut q_r);
+        fresh.q().apply(&mut q_f);
+        assert_eq!(q_r, q_f);
+
+        if m >= 192 {
+            let plain = Ple::decompose_plain(bit_matrix(&a2, n), &mut PleScratch::new());
+            assert_eq!(naive_of(reused.lu()), naive_of(plain.lu()));
+            assert_eq!(reused.rank(), plain.rank());
+            assert_eq!(reused.pivot_rows(), plain.pivot_rows());
+            assert_eq!(reused.col_rank_profile(), plain.col_rank_profile());
+        }
+    }
+}
+
+#[test]
+fn redecompose_shape_mismatch_panics_leaving_self_unchanged() {
+    let mut scratch = PleScratch::new();
+    let mut ple = Ple::decompose(BitMatrix::identity(4).unwrap(), &mut scratch);
+    let wrong = BitMatrix::identity(5).unwrap();
+    common::assert_panics_with(
+        "bits::Ple::redecompose",
+        std::panic::AssertUnwindSafe(|| {
+            ple.redecompose(&wrong, &mut scratch);
+        }),
+    );
+    assert_eq!((ple.rows(), ple.cols(), ple.rank()), (4, 4, 4));
+}
+
+#[test]
+fn wide_rowwise_right_kernel_matches_dense_and_annihilates() {
+    for (m, n, rank) in [
+        (32, 64, 32),
+        (73, 150, 73),
+        (10, 65, 1),
+        (12, 12, 0),
+        (12, 12, 12),
+        (80, 129, 64),
+        (90, 135, 67),
+    ] {
+        let a = naive_with_rank(m, n, rank, 0xB700 ^ ((m << 8 | n | rank << 16) as u64));
+        let bits = Ple::decompose(bit_matrix(&a, n), &mut PleScratch::new());
+        let dense = DensePle::decompose(dense_matrix(&a, n));
+        let kdim = n - rank;
+        let mut k_bits = zeros(n, kdim);
+        bits.right_kernel_into(&mut k_bits);
+        let mut k_dense = Matrix::<Gf8B>::zeros(n, kdim).unwrap();
+        dense.right_kernel_into(&mut k_dense);
+        assert_bits_eq(&k_bits, &k_dense, &format!("kernel ({m},{n},{rank})"));
+        let prod = naive_mul(&a, &naive_of(&k_bits));
+        assert!(prod.iter().all(|row| row.iter().all(|&b| !b)));
+    }
+}

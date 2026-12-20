@@ -128,41 +128,60 @@ impl Ple {
     /// and zeros at every other free position — the same convention as the
     /// dense domain.
     ///
+    /// Back-substitution runs row-wise across all kernel columns at once
+    /// through [`fgf::ops::bits`].
+    ///
     /// # Panics
     ///
     /// Panics unless `out` is `n × (n - rank)`.
     #[track_caller]
     pub fn right_kernel_into(&self, out: &mut BitMatrix) {
         let (cols, rank) = (self.cols(), self.rank());
+        let nullity = cols - rank;
         assert_eq!(
             (out.rows(), out.cols()),
-            (cols, cols - rank),
-            "bits::Ple::right_kernel_into: output is {}x{}, expected {}x{}",
+            (cols, nullity),
+            "bits::Ple::right_kernel_into: output is {}x{}, expected {cols}x{nullity}",
             out.rows(),
             out.cols(),
-            cols,
-            cols - rank
         );
-        let lu = self.lu_matrix();
         for row in 0..cols {
             out.zero_row(row);
         }
-        for col in 0..(cols - rank) {
-            let free = rank + col;
-            for piv in (0..rank).rev() {
-                // acc = lu[piv][free] XOR sum_{term>piv} lu[piv][term]·z[term].
-                let mut acc = lu.get(piv, free);
-                for term in (piv + 1)..rank {
-                    if out.get(term, col) {
-                        acc ^= lu.get(piv, term);
-                    }
-                }
-                // Pivot is one, so z[piv] = acc.
-                out.set(piv, col, acc);
-            }
-            out.set(free, col, true);
+        if nullity == 0 {
+            return;
         }
-        // x = Q·z: un-permute the solution entries.
+        for col in 0..nullity {
+            out.set(rank + col, col, true);
+        }
+        let lu = self.lu_matrix();
+        for piv in (0..rank).rev() {
+            bits::copy_range_into(
+                out.live_row_mut(piv),
+                nullity,
+                0..nullity,
+                cols,
+                rank,
+                lu.row(piv),
+            );
+            let lu_row = lu.row(piv);
+            let mut c = piv + 1;
+            while c < rank {
+                let byte_idx = c / 8;
+                let shift = c % 8;
+                let valid = (rank - c).min(8 - shift);
+                let mask = ((1u16 << valid) - 1) as u8;
+                let mut bits_byte = (lu_row[byte_idx] >> shift) & mask;
+                while bits_byte != 0 {
+                    let term = c + bits_byte.trailing_zeros() as usize;
+                    let (row_dst, row_src) = out.two_live_rows(piv, term);
+                    bits::xor_assign(row_dst, row_src);
+                    bits_byte &= bits_byte - 1;
+                }
+                c += valid;
+            }
+        }
+        // x = Q·z: un-permute the solution entries across all columns.
         out.apply_row_perm_inv(self.q_perm());
     }
 

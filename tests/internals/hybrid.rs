@@ -2549,3 +2549,155 @@ fn incremental_resolve_in_place_lu_update_covers_column_swap_and_dependent_rows(
         assert_eq!(pvals.row(c), System::<Gf8B>::pack(&y[c]).as_slice());
     }
 }
+
+#[test]
+fn wide_inactive_spill_retention_and_deferred_release() {
+    // 150 initially inactive columns force `SmallWords` past 2 words (128 bits),
+    // and rows with > 8 active entries force `SmallCols` to spill and retain capacity.
+    // 70 deferred rows exercise both 64-lane and 16-lane deferred release
+    // with binary and field pivot rows and `HybridPlan` replay.
+    let active_cols = 32usize;
+    let inactive_cols = 150usize;
+    let n = active_cols + inactive_cols;
+    let sym = 4usize;
+    let initial: Vec<u32> = (active_cols as u32..n as u32).collect();
+    let x = random_solution::<Gf8B>(n, sym, 0x5911_0001);
+    let mut sys = System::<Gf8B>::new(n, sym);
+    let mut solver = Hybrid::<Gf8B>::with_initial_inactive(n, sym, &initial);
+
+    // Binary pivots covering active cols 0..16, touching > 128 inactive ordinals.
+    for c in 0..16u32 {
+        let mut sup = vec![c];
+        sup.push((active_cols + (c as usize) * 3) as u32);
+        sup.push((active_cols + 130 + (c as usize)) as u32);
+        let coeffs = vec![E::ONE; sup.len()];
+        sys.push_consistent(sup.clone(), coeffs, &x);
+        solver.push_binary_row(&sup, &sys.rows.last().unwrap().2);
+    }
+    // Field pivots covering active cols 16..32, touching inactive cols > 128.
+    for c in 16..active_cols {
+        let sup = vec![
+            c as u32,
+            (active_cols + c) as u32,
+            (active_cols + 128 + (c - 16)) as u32,
+        ];
+        let coeffs = vec![
+            Gf8B::decode(&[2]),
+            Gf8B::decode(&[3]),
+            Gf8B::decode(&[(c as u8) + 1]),
+        ];
+        sys.push_consistent(sup.clone(), coeffs.clone(), &x);
+        solver.push_field_row(&sup, &coeffs, &sys.rows.last().unwrap().2);
+    }
+    // Wide binary rows spanning > 8 active columns plus inactive columns > 128.
+    for r in 0..10usize {
+        let mut sup: Vec<u32> = (r..r + 12).map(|c| c as u32).collect();
+        sup.push((active_cols + r * 5) as u32);
+        sup.push((active_cols + 132 + r) as u32);
+        let coeffs = vec![E::ONE; sup.len()];
+        sys.push_consistent(sup.clone(), coeffs, &x);
+        solver.push_binary_row(&sup, &sys.rows.last().unwrap().2);
+    }
+    // 70 deferred rows pinning the first 70 inactive columns (chunk of 64 + chunk of 6)
+    // while coupling through active binary and field pivots.
+    for d in 0..70usize {
+        let mut sup = vec![
+            (d % 16) as u32,
+            (16 + (d % 16)) as u32,
+            (active_cols + d) as u32,
+        ];
+        sup.sort_unstable();
+        let coeffs = vec![
+            Gf8B::decode(&[((d * 5) % 253 + 1) as u8]),
+            Gf8B::decode(&[((d * 7) % 253 + 2) as u8]),
+            Gf8B::decode(&[((d * 3) % 253 + 3) as u8]),
+        ];
+        sys.push_consistent(sup.clone(), coeffs.clone(), &x);
+        solver.push_deferred_field_row(&sup, &coeffs, &sys.rows.last().unwrap().2);
+    }
+    // Pin remaining inactive columns 70..150 directly with binary rows so the
+    // system is full rank and exercises `back_substitute_binary_row` and
+    // `SmallWords` spill/reset cleanly.
+    for d in 70..inactive_cols {
+        let sup = vec![(active_cols + d) as u32];
+        let coeffs = vec![E::ONE];
+        sys.push_consistent(sup.clone(), coeffs, &x);
+        solver.push_binary_row(&sup, &sys.rows.last().unwrap().2);
+    }
+
+    let mut values = Matrix::<Gf8B>::zeros(n, sym).unwrap();
+    let mut det = vec![false; n];
+    // Run twice to exercise spill-capacity retention and reset across solves.
+    for _ in 0..2 {
+        let rank = solver.solve_into(&mut values, &mut det).unwrap();
+        assert_eq!(rank, n);
+        for c in 0..n {
+            assert!(det[c]);
+            assert_eq!(values.row(c), System::<Gf8B>::pack(&x[c]).as_slice());
+        }
+    }
+
+    let plan = solver.compile_plan();
+    let y = random_solution::<Gf8B>(n, sym, 0x5911_0002);
+    let mut flat_y = Vec::with_capacity(sys.rows.len() * sym);
+    for (sup, coeffs, _) in &sys.rows {
+        flat_y.extend_from_slice(&payload(sup, coeffs, &y, sym));
+    }
+    let mut pvals = Matrix::<Gf8B>::zeros(n, sym).unwrap();
+    let mut scratch = HybridPlanScratch::<Gf8B>::new();
+    let rank = plan
+        .solve_into(&flat_y, sym, &mut pvals, &mut scratch)
+        .unwrap();
+    assert_eq!(rank, n);
+    for c in 0..n {
+        assert_eq!(pvals.row(c), System::<Gf8B>::pack(&y[c]).as_slice());
+    }
+}
+
+#[test]
+fn deferred_release_prime_field_matches_ple() {
+    use fgf::prime::Mersenne31;
+
+    // 20 deferred rows (64-lane chunk) + 4 deferred rows (16-lane chunk) with
+    // both binary-pushed (all-ones) and field pivots over Mersenne31.
+    let active = 6usize;
+    let inactive = 24usize;
+    let n = active + inactive;
+    let sym = 2usize;
+    let sym_len = sym * Mersenne31::BYTES;
+    let initial: Vec<u32> = (active as u32..n as u32).collect();
+    let x = random_solution::<Mersenne31>(n, sym, 0x9F11_0001);
+    let mut sys = System::<Mersenne31>::new(n, sym);
+    let mut solver = Hybrid::<Mersenne31>::with_initial_inactive(n, sym_len, &initial);
+
+    for c in 0..active as u32 {
+        let sup = vec![c, active as u32 + c];
+        let coeffs = vec![Elem::<Mersenne31>::ONE, Elem::<Mersenne31>::from_raw(c + 2)];
+        sys.push_consistent(sup.clone(), coeffs.clone(), &x);
+        solver.push_field_row(&sup, &coeffs, &sys.rows.last().unwrap().2);
+    }
+    for d in 0..inactive {
+        let mut sup = vec![
+            (d % active) as u32,
+            ((d + 1) % active) as u32,
+            (active + d) as u32,
+        ];
+        sup.sort_unstable();
+        let coeffs = vec![
+            Elem::<Mersenne31>::from_raw((d as u32 % 17) + 1),
+            Elem::<Mersenne31>::from_raw((d as u32 % 13) + 2),
+            Elem::<Mersenne31>::from_raw((d as u32 % 11) + 3),
+        ];
+        sys.push_consistent(sup.clone(), coeffs.clone(), &x);
+        solver.push_deferred_field_row(&sup, &coeffs, &sys.rows.last().unwrap().2);
+    }
+
+    let mut values = Matrix::<Mersenne31>::zeros(n, sym).unwrap();
+    let mut det = vec![false; n];
+    let rank = solver.solve_into(&mut values, &mut det).unwrap();
+    assert_eq!(rank, n);
+    for c in 0..n {
+        assert!(det[c]);
+        assert_eq!(values.row(c), System::<Mersenne31>::pack(&x[c]).as_slice());
+    }
+}

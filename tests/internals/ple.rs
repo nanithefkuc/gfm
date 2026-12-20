@@ -991,3 +991,490 @@ fn inconsistent_row_maps_to_the_original_row() {
     assert_eq!(out.row(0), &[7]);
     assert_eq!(out.row(1), &[9]);
 }
+
+#[test]
+fn redecompose_rect_matches_fresh_and_ignores_inactive_cells() {
+    use common::{Goldilocks, Mersenne31};
+
+    fn check<F: FieldBuffer>(
+        cap_r: usize,
+        cap_c: usize,
+        act_r: usize,
+        act_c: usize,
+        rank: usize,
+        seed: u64,
+    ) {
+        let active_naive = naive_with_rank::<F>(act_r, act_c, rank, seed);
+        let mut backing = Matrix::<F>::zeros(cap_r, cap_c).unwrap();
+        // Fill the entire backing matrix with nonzero poison first.
+        let poison = naive_noise::<F>(cap_r, cap_c, seed ^ 0xDEAD_BEEF);
+        for r in 0..cap_r {
+            for c in 0..cap_c {
+                backing.set(r, c, poison[r][c]);
+            }
+        }
+        // Overwrite only the top-left active window.
+        for r in 0..act_r {
+            for c in 0..act_c {
+                backing.set(r, c, active_naive[r][c]);
+            }
+        }
+
+        let mut reused = Ple::decompose(Matrix::<F>::zeros(cap_r, cap_c).unwrap());
+        reused.redecompose_rect(&backing, act_r, act_c);
+        let fresh = Ple::decompose(crate_matrix::<F>(&active_naive));
+
+        assert_eq!((reused.rows(), reused.cols()), (act_r, act_c));
+        assert_eq!(reused.rank(), fresh.rank());
+        assert_eq!(reused.pivot_rows(), fresh.pivot_rows());
+        assert_eq!(reused.col_rank_profile(), fresh.col_rank_profile());
+
+        if act_r == act_c {
+            assert_eq!(reused.det(), fresh.det());
+            if reused.rank() == act_r {
+                let mut inv_r = Matrix::<F>::zeros(act_r, act_r).unwrap();
+                let mut inv_f = Matrix::<F>::zeros(act_r, act_r).unwrap();
+                reused.inverse_into(&mut inv_r).unwrap();
+                fresh.inverse_into(&mut inv_f).unwrap();
+                assert_eq!(inv_r, inv_f);
+            }
+        }
+
+        let mut rref_r = Matrix::<F>::zeros(act_r, act_c).unwrap();
+        let mut rref_f = Matrix::<F>::zeros(act_r, act_c).unwrap();
+        reused.rref_into(&mut rref_r);
+        fresh.rref_into(&mut rref_f);
+        assert_eq!(rref_r, rref_f);
+
+        let nullity = act_c - reused.rank();
+        let mut k_r = Matrix::<F>::zeros(act_c, nullity).unwrap();
+        let mut k_f = Matrix::<F>::zeros(act_c, nullity).unwrap();
+        reused.right_kernel_into(&mut k_r);
+        fresh.right_kernel_into(&mut k_f);
+        assert_eq!(k_r, k_f);
+
+        let mut col_buf = vec![Elem::<F>::ZERO; act_c];
+        for free_idx in 0..nullity {
+            reused.right_kernel_column_into(free_idx, &mut col_buf);
+            for r in 0..act_c {
+                assert_eq!(col_buf[r], k_r.get(r, free_idx));
+            }
+        }
+
+        if act_r > 0 && act_c > 0 {
+            let x_true = naive_noise::<F>(act_c, 3, seed ^ 0x5017);
+            let b_naive = naive_mul::<F>(&active_naive, &x_true);
+            let rhs = crate_matrix::<F>(&b_naive);
+            let mut sol_r = Matrix::<F>::zeros(act_c, 3).unwrap();
+            let mut sol_f = Matrix::<F>::zeros(act_c, 3).unwrap();
+            reused
+                .solve_into(&rhs, &mut sol_r, &mut SolveScratch::new())
+                .unwrap();
+            fresh
+                .solve_into(&rhs, &mut sol_f, &mut SolveScratch::new())
+                .unwrap();
+            assert_eq!(sol_r, sol_f);
+        }
+
+        // Restoring full backing shape via `redecompose` works cleanly.
+        reused.redecompose(|view| {
+            for r in 0..cap_r {
+                view.row_mut(r).copy_from_slice(backing.row(r));
+            }
+        });
+        assert_eq!((reused.rows(), reused.cols()), (cap_r, cap_c));
+        assert_eq!(reused.rank(), Ple::decompose(backing).rank());
+    }
+
+    for &(act_r, act_c, rank) in &[
+        (0, 0, 0),
+        (1, 1, 1),
+        (19, 19, 19),
+        (12, 20, 7),
+        (25, 13, 10),
+    ] {
+        check::<Gf8B>(40, 40, act_r, act_c, rank, 0xA400 + act_r as u64);
+        check::<Gf16>(40, 40, act_r, act_c, rank, 0xA500 + act_r as u64);
+        check::<Mersenne31>(40, 40, act_r, act_c, rank, 0xA600 + act_r as u64);
+        check::<Goldilocks>(40, 40, act_r, act_c, rank, 0xA700 + act_r as u64);
+    }
+}
+
+#[test]
+fn redecompose_rect_and_kernel_column_e3_panics() {
+    let mat = Matrix::<Gf8B>::identity(4).unwrap();
+    let mut ple = Ple::decompose(Matrix::<Gf8B>::identity(3).unwrap());
+    common::assert_panics_with(
+        "Ple::redecompose_rect",
+        std::panic::AssertUnwindSafe(|| {
+            ple.redecompose_rect(&mat, 4, 3);
+        }),
+    );
+    assert_eq!((ple.rows(), ple.cols(), ple.rank()), (3, 3, 3));
+
+    let small = Matrix::<Gf8B>::identity(2).unwrap();
+    common::assert_panics_with(
+        "Ple::redecompose_rect",
+        std::panic::AssertUnwindSafe(|| {
+            ple.redecompose_rect(&small, 3, 2);
+        }),
+    );
+    assert_eq!((ple.rows(), ple.cols(), ple.rank()), (3, 3, 3));
+
+    let mut sentinel = [Elem::<Gf8B>::from_raw(0xAB); 3];
+    common::assert_panics_with(
+        "Ple::right_kernel_column_into",
+        std::panic::AssertUnwindSafe(|| {
+            ple.right_kernel_column_into(0, &mut sentinel);
+        }),
+    );
+    assert_eq!(sentinel, [Elem::<Gf8B>::from_raw(0xAB); 3]);
+
+    let rank_def = Ple::decompose(Matrix::<Gf8B>::zeros(2, 4).unwrap());
+    let mut short = [Elem::<Gf8B>::from_raw(0xCD); 3];
+    common::assert_panics_with(
+        "Ple::right_kernel_column_into",
+        std::panic::AssertUnwindSafe(|| {
+            rank_def.right_kernel_column_into(0, &mut short);
+        }),
+    );
+    assert_eq!(short, [Elem::<Gf8B>::from_raw(0xCD); 3]);
+}
+
+#[test]
+fn level3_above_128_agrees_byte_for_byte_across_field_families() {
+    use common::{Goldilocks, Mersenne31};
+    type Residue32 = fgf::FiniteField<2_013_265_921, 1>;
+
+    fn check<F: FieldBuffer>(order: usize, rank: usize, seed: u64) {
+        let a = packed_with_rank::<F>(order, order, rank, seed);
+        let mat = matrix_of::<F>(&a, order);
+        let blocked = Ple::decompose(mat.clone());
+        let forced = Ple::decompose_with_panel_width(mat.clone(), 32);
+        let unblocked = Ple::decompose_with_panel_width(mat, 1);
+
+        assert_eq!(blocked.rank(), rank);
+        assert_eq!(blocked.rank(), unblocked.rank());
+        assert_eq!(forced.rank(), unblocked.rank());
+        assert_eq!(blocked.pivot_rows(), unblocked.pivot_rows());
+        assert_eq!(blocked.col_rank_profile(), unblocked.col_rank_profile());
+        for r in 0..order {
+            assert_eq!(blocked.lu().row(r), unblocked.lu().row(r), "lu row {r}");
+            assert_eq!(
+                forced.lu().row(r),
+                unblocked.lu().row(r),
+                "forced lu row {r}"
+            );
+        }
+        let mut p_b: Vec<usize> = (0..order).collect();
+        let mut p_u = p_b.clone();
+        blocked.p().apply(&mut p_b);
+        unblocked.p().apply(&mut p_u);
+        assert_eq!(p_b, p_u);
+        let mut q_b: Vec<usize> = (0..order).collect();
+        let mut q_u = q_b.clone();
+        blocked.q().apply(&mut q_b);
+        unblocked.q().apply(&mut q_u);
+        assert_eq!(q_b, q_u);
+
+        // Verify Level-3 inverse_into and solve_into on full-rank matrices.
+        if rank == order {
+            let mut inv_b = Matrix::<F>::zeros(order, order).unwrap();
+            let mut inv_u = Matrix::<F>::zeros(order, order).unwrap();
+            blocked.inverse_into(&mut inv_b).unwrap();
+            unblocked.inverse_into(&mut inv_u).unwrap();
+            assert_eq!(inv_b, inv_u);
+
+            let rhs = crate_matrix::<F>(&naive_noise::<F>(order, 11, seed ^ 0x5151));
+            let mut sol_b = Matrix::<F>::zeros(order, 11).unwrap();
+            let mut sol_u = Matrix::<F>::zeros(order, 11).unwrap();
+            blocked
+                .solve_into(&rhs, &mut sol_b, &mut SolveScratch::new())
+                .unwrap();
+            unblocked
+                .solve_into(&rhs, &mut sol_u, &mut SolveScratch::new())
+                .unwrap();
+            assert_eq!(sol_b, sol_u);
+
+            // Check A * inv == I on a sample row-block via Level-3 gemm.
+            let mut prod = Matrix::<F>::zeros(order, order).unwrap();
+            mul_into(&mut prod, &matrix_of::<F>(&a, order), &inv_b);
+            assert_eq!(prod, Matrix::<F>::identity(order).unwrap());
+        } else {
+            let nullity = order - rank;
+            let mut k_b = Matrix::<F>::zeros(order, nullity).unwrap();
+            let mut k_u = Matrix::<F>::zeros(order, nullity).unwrap();
+            blocked.right_kernel_into(&mut k_b);
+            unblocked.right_kernel_into(&mut k_u);
+            assert_eq!(k_b, k_u);
+            let mut prod = Matrix::<F>::zeros(order, nullity).unwrap();
+            mul_into(&mut prod, &matrix_of::<F>(&a, order), &k_b);
+            assert_eq!(prod, Matrix::<F>::zeros(order, nullity).unwrap());
+        }
+    }
+
+    for &(order, rank) in &[(137, 137), (145, 91)] {
+        check::<Gf8B>(order, rank, 0x9100 + order as u64);
+        check::<common::Gf8D>(order, rank, 0x9200 + order as u64);
+        check::<Gf16>(order, rank, 0x9300 + order as u64);
+        check::<Mersenne31>(order, rank, 0x9400 + order as u64);
+        check::<Goldilocks>(order, rank, 0x9500 + order as u64);
+        check::<Residue32>(order, rank, 0x9600 + order as u64);
+        check::<Gf32>(order, rank, 0x9700 + order as u64);
+        check::<Gf64>(order, rank, 0x9800 + order as u64);
+    }
+}
+
+#[test]
+fn level3_gemm_and_trsm_match_naive_across_tile_boundaries() {
+    use common::{Goldilocks, Mersenne31};
+    type Residue32 = fgf::FiniteField<2_013_265_921, 1>;
+
+    fn check_ops<F: FieldBuffer>(m: usize, k: usize, n: usize, seed: u64) {
+        let a_n = naive_noise::<F>(m, k, seed);
+        let b_n = naive_noise::<F>(k, n, seed ^ 0xBEEF);
+        let expected = naive_mul::<F>(&a_n, &b_n);
+        let (a, b) = (crate_matrix::<F>(&a_n), crate_matrix::<F>(&b_n));
+        let mut out = Matrix::<F>::zeros(m, n).unwrap();
+        mul_into(&mut out, &a, &b);
+        assert_eq!(naive_of::<F>(&out), expected);
+
+        let mut l_n = naive_noise::<F>(k, k, seed ^ 0x1111);
+        let mut u_n = naive_noise::<F>(k, k, seed ^ 0x2222);
+        for i in 0..k {
+            for j in 0..k {
+                if j > i {
+                    l_n[i][j] = Elem::<F>::ZERO;
+                } else if j == i {
+                    l_n[i][j] = Elem::<F>::ONE;
+                }
+                if j < i {
+                    u_n[i][j] = Elem::<F>::ZERO;
+                } else if j == i && u_n[i][j].is_zero() {
+                    u_n[i][j] = Elem::<F>::ONE;
+                }
+            }
+        }
+        let rhs = crate_matrix::<F>(&b_n);
+        let mut x = rhs.clone();
+        solve_lower_unit_assign(&mut x, &crate_matrix::<F>(&l_n));
+        assert_eq!(naive_mul::<F>(&l_n, &naive_of::<F>(&x)), b_n);
+
+        let mut y = rhs;
+        solve_upper_assign(&mut y, &crate_matrix::<F>(&u_n));
+        assert_eq!(naive_mul::<F>(&u_n, &naive_of::<F>(&y)), b_n);
+    }
+
+    check_ops::<Gf8B>(35, 37, 41, 0x7E01);
+    check_ops::<Gf16>(35, 37, 41, 0x7E02);
+    check_ops::<Mersenne31>(35, 37, 41, 0x7E03);
+    check_ops::<Goldilocks>(35, 37, 41, 0x7E04);
+    check_ops::<Residue32>(35, 37, 41, 0x7E05);
+}
+
+#[test]
+fn sparse_strip_sparse_tile_and_partial_active_row_level3_match_naive() {
+    fn nz<F: FieldBuffer>(candidate: Elem<F>) -> Elem<F> {
+        if candidate.is_zero() {
+            Elem::<F>::ONE
+        } else {
+            candidate
+        }
+    }
+
+    fn check_field<F: FieldBuffer>(seed: u64) {
+        let (m, k, n) = (24usize, 96usize, 24usize);
+        let mut a_n = vec![vec![Elem::<F>::ZERO; k]; m];
+        let b_n = naive_noise::<F>(k, n, seed ^ 0x4444);
+        // Strip 0..32: sparse (4 nonzeros across 4 rows and 4 cols => 25% < 33%).
+        for idx in 0..4usize {
+            a_n[idx][idx * 3] = nz(b_n[idx][idx]);
+        }
+        // Strip 32..64: dense overall (5 of 8 rows in tile 8..16 fully populated),
+        // with tile 0..8 sparse (1 nonzero per row, 4 rows x 4 cols => 25% < 33%).
+        for r in 0..4usize {
+            a_n[r][32 + r * 2] = nz(b_n[r][0]);
+        }
+        for r in [8usize, 9, 11, 13, 14] {
+            for c in 32..40usize {
+                a_n[r][c] = nz(b_n[c - 32][(r + c) % n]);
+            }
+        }
+        // Strip 64..96: completely empty.
+        let expected = naive_mul::<F>(&a_n, &b_n);
+        let mut out = Matrix::<F>::zeros(m, n).unwrap();
+        mul_into(&mut out, &crate_matrix::<F>(&a_n), &crate_matrix::<F>(&b_n));
+        assert_eq!(naive_of::<F>(&out), expected);
+
+        // Same-matrix path (`Ple::decompose`), `sub_mul_self_with` (`solve_into`),
+        // and stack path (`inverse_into`) on a sparse-banded invertible matrix.
+        let order = 80usize;
+        let mut mat = Matrix::<F>::identity(order).unwrap();
+        for r in 0..order {
+            if r + 1 < order {
+                mat.set(r, r + 1, nz(b_n[r % k][0]));
+            }
+            if r >= 4 && r % 8 == 0 {
+                mat.set(r, r - 4, nz(b_n[r % k][1]));
+            }
+        }
+        // One dense 5x8 off-diagonal block triggering partial-active-row Level-3.
+        for r in [64usize, 65, 67, 69, 70] {
+            for c in 0..8usize {
+                mat.set(r, c, nz(b_n[(r + c) % k][2]));
+            }
+        }
+        let blocked = Ple::decompose_with_panel_width(mat.clone(), 32);
+        let unblocked = Ple::decompose_with_panel_width(mat.clone(), 1);
+        assert_eq!(blocked.rank(), order);
+        assert_eq!(blocked.rank(), unblocked.rank());
+        for r in 0..order {
+            assert_eq!(blocked.lu().row(r), unblocked.lu().row(r), "lu row {r}");
+        }
+        let auto = Ple::decompose(mat.clone());
+        assert_eq!(auto.rank(), order);
+        for r in 0..order {
+            assert_eq!(auto.lu().row(r), unblocked.lu().row(r), "auto lu row {r}");
+        }
+        let mut inv_b = Matrix::<F>::zeros(order, order).unwrap();
+        let mut inv_u = Matrix::<F>::zeros(order, order).unwrap();
+        blocked.inverse_into(&mut inv_b).unwrap();
+        unblocked.inverse_into(&mut inv_u).unwrap();
+        assert_eq!(inv_b, inv_u);
+
+        let rhs = crate_matrix::<F>(&naive_noise::<F>(order, 7, seed ^ 0x5151));
+        let mut sol_b = Matrix::<F>::zeros(order, 7).unwrap();
+        let mut sol_u = Matrix::<F>::zeros(order, 7).unwrap();
+        blocked
+            .solve_into(&rhs, &mut sol_b, &mut SolveScratch::new())
+            .unwrap();
+        unblocked
+            .solve_into(&rhs, &mut sol_u, &mut SolveScratch::new())
+            .unwrap();
+        assert_eq!(sol_b, sol_u);
+    }
+
+    check_field::<Gf8B>(0x9A01);
+    check_field::<Gf16>(0x9A02);
+}
+
+#[test]
+fn unit_only_strip_gather_matches_naive_for_gf8_and_mersenne31() {
+    use common::Mersenne31;
+
+    // Binary {0, 1} on Gf8B: both sparse unit strip (< 2 * active_rows) and
+    // dense unit strip (>= 2 * active_rows) across mul_into, Ple::decompose,
+    // solve_into, and inverse_into (stack path).
+    let (m, k, n) = (16usize, 64usize, 16usize);
+    let mut a_b = vec![vec![Elem::<Gf8B>::ZERO; k]; m];
+    let b_b = naive_noise::<Gf8B>(k, n, 0x8B10);
+    // Strip 0..32: dense unit-only (~50% density >= 2 * active_rows).
+    for r in 0..m {
+        for c in 0..16usize {
+            if (r + c) % 2 == 0 {
+                a_b[r][c] = Elem::<Gf8B>::ONE;
+            }
+        }
+    }
+    // Strip 32..64: sparse unit-only (1 entry per row < 2 * active_rows).
+    for r in 0..m {
+        a_b[r][32 + r] = Elem::<Gf8B>::ONE;
+    }
+    let exp_b = naive_mul::<Gf8B>(&a_b, &b_b);
+    let mut out_b = Matrix::<Gf8B>::zeros(m, n).unwrap();
+    mul_into(
+        &mut out_b,
+        &crate_matrix::<Gf8B>(&a_b),
+        &crate_matrix::<Gf8B>(&b_b),
+    );
+    assert_eq!(naive_of::<Gf8B>(&out_b), exp_b);
+
+    // Same-matrix and stack inverse paths over Gf8B with dense unit lower block.
+    let order = 48usize;
+    let mut mat_b = Matrix::<Gf8B>::identity(order).unwrap();
+    for r in 16..order {
+        for c in 0..12usize {
+            if (r * 3 + c) % 2 == 0 {
+                mat_b.set(r, c, Elem::<Gf8B>::ONE);
+            }
+        }
+    }
+    let blocked_b = Ple::decompose(mat_b.clone());
+    let unblocked_b = Ple::decompose_with_panel_width(mat_b.clone(), 1);
+    assert_eq!(blocked_b.rank(), order);
+    for r in 0..order {
+        assert_eq!(blocked_b.lu().row(r), unblocked_b.lu().row(r));
+    }
+    let mut inv_b = Matrix::<Gf8B>::zeros(order, order).unwrap();
+    let mut inv_u = Matrix::<Gf8B>::zeros(order, order).unwrap();
+    blocked_b.inverse_into(&mut inv_b).unwrap();
+    unblocked_b.inverse_into(&mut inv_u).unwrap();
+    assert_eq!(inv_b, inv_u);
+    let rhs_b = crate_matrix::<Gf8B>(&naive_noise::<Gf8B>(order, 8, 0x8B20));
+    let mut sol_b = Matrix::<Gf8B>::zeros(order, 8).unwrap();
+    let mut sol_u = Matrix::<Gf8B>::zeros(order, 8).unwrap();
+    blocked_b
+        .solve_into(&rhs_b, &mut sol_b, &mut SolveScratch::new())
+        .unwrap();
+    unblocked_b
+        .solve_into(&rhs_b, &mut sol_u, &mut SolveScratch::new())
+        .unwrap();
+    assert_eq!(sol_b, sol_u);
+
+    // Mersenne31 {0, P - 1} under NEGATE = true (effective coefficient is +1).
+    let neg_one = Elem::<Mersenne31>::ONE.neg();
+    let b_m = naive_noise::<Mersenne31>(16, 8, 0x3110);
+    let mut mat_m = Matrix::<Mersenne31>::identity(40).unwrap();
+    for r in 16..40usize {
+        for c in 0..8usize {
+            if (r + c) % 2 == 0 {
+                mat_m.set(r, c, neg_one);
+            }
+        }
+    }
+    let blocked_m = Ple::decompose(mat_m.clone());
+    let unblocked_m = Ple::decompose_with_panel_width(mat_m.clone(), 1);
+    assert_eq!(blocked_m.rank(), 40);
+    for r in 0..40 {
+        assert_eq!(blocked_m.lu().row(r), unblocked_m.lu().row(r));
+    }
+    let mut out_m = Matrix::<Mersenne31>::zeros(8, 8).unwrap();
+    let ones_m = vec![vec![Elem::<Mersenne31>::ONE; 16]; 8];
+    mul_into(
+        &mut out_m,
+        &crate_matrix::<Mersenne31>(&ones_m),
+        &crate_matrix::<Mersenne31>(&b_m),
+    );
+    assert_eq!(naive_of::<Mersenne31>(&out_m), naive_mul(&ones_m, &b_m));
+    let mut sol_mb = Matrix::<Mersenne31>::zeros(40, 8).unwrap();
+    let mut sol_mu = Matrix::<Mersenne31>::zeros(40, 8).unwrap();
+    let rhs_m = crate_matrix::<Mersenne31>(&naive_noise::<Mersenne31>(40, 8, 0x3120));
+    blocked_m
+        .solve_into(&rhs_m, &mut sol_mb, &mut SolveScratch::new())
+        .unwrap();
+    unblocked_m
+        .solve_into(&rhs_m, &mut sol_mu, &mut SolveScratch::new())
+        .unwrap();
+    assert_eq!(sol_mb, sol_mu);
+    let mut inv_mb = Matrix::<Mersenne31>::zeros(40, 40).unwrap();
+    let mut inv_mu = Matrix::<Mersenne31>::zeros(40, 40).unwrap();
+    blocked_m.inverse_into(&mut inv_mb).unwrap();
+    unblocked_m.inverse_into(&mut inv_mu).unwrap();
+    assert_eq!(inv_mb, inv_mu);
+
+    // Explicit unit-only upper triangle (> TRSM_BLOCK) for `has_non_unit_upper`.
+    let k_u = 24usize;
+    let mut u_n = vec![vec![Elem::<Gf8B>::ZERO; k_u]; k_u];
+    for (r, row) in u_n.iter_mut().enumerate() {
+        row[r] = Elem::<Gf8B>::ONE;
+        for (c, cell) in row.iter_mut().enumerate().skip(r + 1) {
+            if (r + c) % 2 == 0 {
+                *cell = Elem::<Gf8B>::ONE;
+            }
+        }
+    }
+    let rhs_u = naive_noise::<Gf8B>(k_u, 6, 0x8B30);
+    let mut x_u = crate_matrix::<Gf8B>(&rhs_u);
+    solve_upper_assign(&mut x_u, &crate_matrix::<Gf8B>(&u_n));
+    assert_eq!(naive_mul(&u_n, &naive_of::<Gf8B>(&x_u)), rhs_u);
+}
