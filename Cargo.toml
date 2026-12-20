@@ -1,6 +1,6 @@
 [package]
 name = "gfm"
-version = "2.2.4"
+version = "2.3.0"
 edition = "2024"
 rust-version = "1.93"
 autotests = false
