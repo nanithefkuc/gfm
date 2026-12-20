@@ -7,12 +7,13 @@
 //!    rows inactivate their surplus columns. Coefficient elimination runs
 //!    eagerly (it is cheap and sparse); the payload operations are recorded.
 //! 2. **Deferred application.** Payload row operations are replayed only onto
-//!    the rows the answer reads — pivots and an independent set of dense-block
-//!    rows — so redundant received rows are never paid for.
+//!    the rows the answer reads — the non-deferred independent dense-block
+//!    rows and their log ancestors — so redundant received rows are never paid
+//!    for.
 //! 3. **Dense phase.** The inactivated columns form a small `g`-wide block,
-//!    solved by [`Ple`].
+//!    solved through sparse `L`/`U` factors compiled from a single [`Ple`].
 //! 4. **Back-substitution.** The inactive solution flows back through the
-//!    pivot rows, in reverse pivot order.
+//!    original pivot rows, in forward pivot order.
 //!
 //! Correctness does not rest on the schedule: every stage is exact Gaussian
 //! elimination. `Hybrid` agrees with a dense `Ple` on rank, consistency,
@@ -23,36 +24,22 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{SparseEquation, SparseEquationSource};
+use fgf::{Elem, FieldBuffer, FieldElem, ops};
+
+use super::{HybridPlan, SparseEquation, SparseEquationSource};
 use crate::InconsistentError;
-use crate::dense::{Matrix, Ple, SmallMatrix, SolveScratch};
+use crate::dense::{Matrix, Ple, ViewMut};
 use crate::hybrid::colindex::ColumnIndex;
 use crate::hybrid::deferred::DeferredLog;
+use crate::hybrid::plan::{
+    CompiledDenseFactors, DeferredRhsChunk, PlanInputs, back_substitute_binary_row,
+    eval_binary_sum, row_axpy, row_axpy_pitched,
+};
 use crate::hybrid::schedule::Components;
-use crate::hybrid::sparse::{MergeScratch, NOT_FROZEN, Row};
-macro_rules! dispatch_small_solve {
-    ($solver:expr, $order:expr; $($k:literal),+ $(,)?) => {
-        match $order {
-            $($k => $solver.solve_small::<$k>()
-                .expect("independent dense basis is full rank"),)+
-            _ => unreachable!("small-matrix order exceeds dispatch table"),
-        }
-    };
-}
-
-/// Deferred rows processed per release group. A wider group amortizes one
-/// pass over every relevant pivot row's support across more rows; the
-/// accumulator stays `g`-wide either way.
-///
-/// This is a fixed structural width: it matches the `u64` bitmask width of
-/// `release_mask`, which records one seeded-lane bit per column. It is not a
-/// measured crossover and does not tune.
-const RELEASE_LANES: usize = 64;
+use crate::hybrid::sparse::{InputStore, MergeScratch, NOT_FROZEN, Row};
 
 /// Inactive-ordinal sentinel for a column that is not in the dense block.
 const RELEASE_NOT_INACTIVE: u32 = u32::MAX;
-
-use fgf::{Elem, FieldBuffer, FieldElem, ops};
 
 /// Largest representable unknown count: columns are addressed as `u32`.
 const MAX_COLS: usize = u32::MAX as usize;
@@ -69,18 +56,137 @@ enum PushError {
     PayloadLength(usize),
 }
 
-/// `acc += factors`, lane by lane over the fixed release width.
-///
-/// The width is a compile-time constant and both operands are arrays, so
-/// the loop carries no bounds check and lowers to whole-vector field
-/// addition — the reason dead lanes are staged as zero rather than skipped.
-#[inline]
-fn add_lanes<F: FieldBuffer>(
-    acc: &mut [Elem<F>; RELEASE_LANES],
-    factors: &[Elem<F>; RELEASE_LANES],
-) {
-    for (slot, &factor) in acc.iter_mut().zip(factors.iter()) {
-        *slot = slot.add(factor);
+/// Bitmask abstraction over `u8` (1-lane), `u16` (16-lane), and `u64` (64-lane)
+/// deferred release.
+trait LaneMask: Copy + Eq {
+    const ZERO: Self;
+    fn bit(lane: usize) -> Self;
+    fn is_zero(self) -> bool;
+    fn bit_or(self, other: Self) -> Self;
+    fn bit_and(self, other: Self) -> Self;
+    fn trailing_zeros(self) -> u32;
+    fn clear_lowest(self) -> Self;
+}
+
+impl LaneMask for u8 {
+    const ZERO: Self = 0;
+
+    #[inline]
+    fn bit(lane: usize) -> Self {
+        1u8 << lane
+    }
+
+    #[inline]
+    fn is_zero(self) -> bool {
+        self == 0
+    }
+
+    #[inline]
+    fn bit_or(self, other: Self) -> Self {
+        self | other
+    }
+
+    #[inline]
+    fn bit_and(self, other: Self) -> Self {
+        self & other
+    }
+
+    #[inline]
+    fn trailing_zeros(self) -> u32 {
+        Self::trailing_zeros(self)
+    }
+
+    #[inline]
+    fn clear_lowest(self) -> Self {
+        self & self.wrapping_sub(1)
+    }
+}
+
+impl LaneMask for u16 {
+    const ZERO: Self = 0;
+
+    #[inline]
+    fn bit(lane: usize) -> Self {
+        1u16 << lane
+    }
+
+    #[inline]
+    fn is_zero(self) -> bool {
+        self == 0
+    }
+
+    #[inline]
+    fn bit_or(self, other: Self) -> Self {
+        self | other
+    }
+
+    #[inline]
+    fn bit_and(self, other: Self) -> Self {
+        self & other
+    }
+
+    #[inline]
+    fn trailing_zeros(self) -> u32 {
+        Self::trailing_zeros(self)
+    }
+
+    #[inline]
+    fn clear_lowest(self) -> Self {
+        self & self.wrapping_sub(1)
+    }
+}
+
+impl LaneMask for u64 {
+    const ZERO: Self = 0;
+
+    #[inline]
+    fn bit(lane: usize) -> Self {
+        1u64 << lane
+    }
+
+    #[inline]
+    fn is_zero(self) -> bool {
+        self == 0
+    }
+
+    #[inline]
+    fn bit_or(self, other: Self) -> Self {
+        self | other
+    }
+
+    #[inline]
+    fn bit_and(self, other: Self) -> Self {
+        self & other
+    }
+
+    #[inline]
+    fn trailing_zeros(self) -> u32 {
+        Self::trailing_zeros(self)
+    }
+
+    #[inline]
+    fn clear_lowest(self) -> Self {
+        self & self.wrapping_sub(1)
+    }
+}
+
+struct ReleaseScratch<F: FieldBuffer, const LANES: usize, M: LaneMask> {
+    lanes: Vec<[Elem<F>; LANES]>,
+    mask: Vec<M>,
+}
+
+impl<F: FieldBuffer, const LANES: usize, M: LaneMask> ReleaseScratch<F, LANES, M> {
+    const fn new() -> Self {
+        Self {
+            lanes: Vec::new(),
+            mask: Vec::new(),
+        }
+    }
+}
+
+impl<F: FieldBuffer, const LANES: usize, M: LaneMask> Default for ReleaseScratch<F, LANES, M> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -113,22 +219,21 @@ pub struct SolveStats {
 /// What the coefficient analysis leaves for the payload pass: everything a
 /// re-solve over the same equations does not have to recompute.
 struct Analysis {
-    /// Whether the cached analysis still describes the pushed equations.
+    /// Whether the cached analysis describes equations `0..analyzed_rows`.
     valid: bool,
+    /// Number of leading equations covered by the cached sparse+dense analysis.
+    analyzed_rows: usize,
     /// Counters the analysis produced.
     stats: SolveStats,
     /// Rank of the residual dense block.
     dense_rank: usize,
-    /// Whether the dense solve takes the compact fixed-order path.
-    use_small: bool,
-    /// Whether the dense solve reads the rank decomposition directly.
-    reuse_rank: bool,
 }
 
 impl Analysis {
     const fn new() -> Self {
         Self {
             valid: false,
+            analyzed_rows: 0,
             stats: SolveStats {
                 inactivations: 0,
                 initial_inactivations: 0,
@@ -138,8 +243,6 @@ impl Analysis {
                 rank: 0,
             },
             dense_rank: 0,
-            use_small: false,
-            reuse_rank: false,
         }
     }
 }
@@ -197,6 +300,60 @@ impl<F: FieldBuffer> Solution<F> {
         );
         self.determined[col]
     }
+
+    /// Overwrites `dst` with the field sum of recovered symbols for the
+    /// columns indexed by `rows`: `dst = sum_{c in rows} self.value(c)`.
+    ///
+    /// `dst` must hold `sym_len` bytes (`self.value(0).len()` when `cols > 0`).
+    /// When `rows` is empty, `dst` is filled with zero bytes. Repeated indices
+    /// in `rows` are valid and contribute once per occurrence.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dst.len()` does not match the solution's symbol byte width
+    /// or if any column index in `rows` is out of bounds (`>= cols`). All
+    /// checks run before any byte of `dst` is written.
+    #[track_caller]
+    pub fn gather_rows_into(&self, rows: &[u32], dst: &mut [u8]) {
+        self.check_gather_args("Solution::gather_rows_into", rows, dst);
+        self.values.gather_rows_into(rows, dst);
+    }
+
+    /// Accumulates the field sum of recovered symbols for the columns indexed
+    /// by `rows` into `dst`: `dst += sum_{c in rows} self.value(c)`.
+    ///
+    /// `dst` must hold `sym_len` bytes (`self.value(0).len()` when `cols > 0`).
+    /// When `rows` is empty, `dst` is left unchanged. Repeated indices in
+    /// `rows` are valid and contribute once per occurrence.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dst.len()` does not match the solution's symbol byte width
+    /// or if any column index in `rows` is out of bounds (`>= cols`). All
+    /// checks run before any byte of `dst` is written.
+    #[track_caller]
+    pub fn gather_rows_add(&self, rows: &[u32], dst: &mut [u8]) {
+        self.check_gather_args("Solution::gather_rows_add", rows, dst);
+        self.values.gather_rows_add(rows, dst);
+    }
+
+    #[track_caller]
+    fn check_gather_args(&self, op: &str, rows: &[u32], dst: &[u8]) {
+        let expected = self.values.live_bytes();
+        assert_eq!(
+            dst.len(),
+            expected,
+            "{op}: destination has {} bytes, expected {expected}",
+            dst.len()
+        );
+        let cols = self.values.rows();
+        for &col in rows {
+            assert!(
+                (col as usize) < cols,
+                "{op}: column {col} out of bounds for {cols} columns"
+            );
+        }
+    }
 }
 
 impl<F: FieldBuffer> core::fmt::Debug for Solution<F> {
@@ -205,6 +362,33 @@ impl<F: FieldBuffer> core::fmt::Debug for Solution<F> {
             .field("cols", &self.values.rows())
             .field("rank", &self.rank)
             .finish_non_exhaustive()
+    }
+}
+
+/// Populates a zeroed dense view from `work_rows` indexed by `rows_list` in a
+/// single sparse pass over frozen bits and explicit entries.
+fn fill_dense_view<F: FieldBuffer>(
+    rows_list: &[usize],
+    work_rows: &[Row<F>],
+    frozen_slot: &[u32],
+    inactive_ord: &[u32],
+    view: &mut ViewMut<'_, F>,
+) {
+    for (i, &row) in rows_list.iter().enumerate() {
+        let work = &work_rows[row];
+        if work.binary {
+            debug_assert!(work.cols.is_empty());
+            work.for_each_frozen_ordinal(|ordinal| {
+                let j = frozen_slot[ordinal] as usize;
+                view.set(i, j, Elem::<F>::ONE);
+            });
+        } else {
+            for (&column, &coefficient) in work.cols.iter().zip(&work.coeffs) {
+                let j = inactive_ord[column as usize];
+                debug_assert_ne!(j, RELEASE_NOT_INACTIVE);
+                view.set(i, j as usize, coefficient);
+            }
+        }
     }
 }
 
@@ -218,19 +402,20 @@ pub struct Hybrid<F: FieldBuffer> {
     cols: usize,
     sym_len: usize,
     sym_cols: usize,
-    rows: Vec<Row<F>>,
+    input: InputStore<F>,
     rhs: Vec<u8>,
     work_rows: Vec<Row<F>>,
     work_rhs: Vec<u8>,
     col: Vec<Col>,
     inactivated_cols: Vec<u32>,
     deferred: Vec<bool>,
-    release_lane: Vec<[Elem<F>; RELEASE_LANES]>,
-    release_mask: Vec<u64>,
-    release_factors: [Elem<F>; RELEASE_LANES],
-    /// Substituted contributions accumulated in the inactive-column space,
-    /// indexed by inactive ordinal — the working set stays `g`-wide.
-    release_acc: Vec<[Elem<F>; RELEASE_LANES]>,
+    deferred_slot: Vec<u32>,
+    release_1: ReleaseScratch<F, 1, u8>,
+    release_16: ReleaseScratch<F, 16, u16>,
+    release_64: ReleaseScratch<F, 64, u64>,
+    deferred_rhs_chunks: Vec<DeferredRhsChunk<F>>,
+    deferred_chunk_count: usize,
+    deferred_rhs: Vec<u8>,
     /// Column → position in the sorted inactive list.
     inactive_ord: Vec<u32>,
     weight_bucket: Vec<Vec<u32>>,
@@ -244,13 +429,8 @@ pub struct Hybrid<F: FieldBuffer> {
     analysis: Analysis,
     row_gen: Vec<u32>,
     generation: u32,
-    deferred_rhs_ops: Vec<(u32, u32, Elem<F>)>,
-    edge_pair: Vec<(u32, u32)>,
-    edge_dirty: Vec<bool>,
     inactivated_touch: Vec<usize>,
     release_order: Vec<usize>,
-    release_chunk_start: usize,
-    release_chunk_end: usize,
     alive: Vec<bool>,
     /// Pivot row, pivot column, and the inverse of that row's pivot
     /// coefficient — read back by release substitution, back-substitution,
@@ -260,18 +440,13 @@ pub struct Hybrid<F: FieldBuffer> {
     inactive: Vec<u32>,
     initial_inactive: Vec<u32>,
     active_weight: Vec<usize>,
-    edge_rows: Vec<usize>,
-    edges: Vec<(u32, u32)>,
     active_of_pivot: Vec<u32>,
     residual: Vec<usize>,
     basis_rows: Vec<usize>,
-    /// Frozen ordinal → u32 byte offset of that column's dense-block row.
-    frozen_src: Vec<u32>,
-    /// Frozen ordinals of the pivot row being substituted, as scratch for
-    /// one gather call; reused across pivots so a solve allocates nothing
-    /// after the first pivots size it.
-    gather_scratch: Vec<u32>,
+    dense_p_rows: Vec<u32>,
+    in_independent_set: Vec<bool>,
     needed: Vec<bool>,
+    determined: Vec<bool>,
     schedule: Components,
     pivot_cols: Vec<u32>,
     pivot_coeffs: Vec<Elem<F>>,
@@ -288,18 +463,16 @@ pub struct Hybrid<F: FieldBuffer> {
     /// Frozen ordinal → column; indexes bit positions in row word vectors.
     frozen_cols: Vec<u32>,
     /// Frozen ordinal → inactive ordinal, built once the inactive set is
-    /// final. Every frozen column is inactive, so the release substitution
-    /// reaches its accumulator slot in one load instead of two.
+    /// final. Every frozen column is inactive, so dense view assembly reaches
+    /// its column ordinal in one load instead of two.
     frozen_slot: Vec<u32>,
     verify_rhs: Vec<u8>,
     log: DeferredLog<F>,
     rank_ple: Option<Ple<F>>,
-    solve_ple: Option<Ple<F>>,
-    dense_rhs: Option<Matrix<F>>,
-    x_inactive: Option<Matrix<F>>,
+    compiled_dense: CompiledDenseFactors<F>,
+    dense_work: Option<Matrix<F>>,
     dense_kernel: Option<Matrix<F>>,
     dependencies: Option<Matrix<F>>,
-    solve_scratch: SolveScratch<F>,
 }
 
 impl<F: FieldBuffer> Hybrid<F> {
@@ -378,7 +551,21 @@ impl<F: FieldBuffer> Hybrid<F> {
             cols,
             sym_len,
             sym_cols,
+            input: InputStore::new(),
+            rhs: Vec::new(),
+            work_rows: Vec::new(),
+            work_rhs: Vec::new(),
+            col: Vec::new(),
+            inactivated_cols: Vec::new(),
             deferred: Vec::new(),
+            deferred_slot: Vec::new(),
+            release_1: ReleaseScratch::new(),
+            release_16: ReleaseScratch::new(),
+            release_64: ReleaseScratch::new(),
+            deferred_rhs_chunks: Vec::new(),
+            deferred_chunk_count: 0,
+            deferred_rhs: Vec::new(),
+            inactive_ord: Vec::new(),
             weight_bucket: Vec::new(),
             bucket_pos: Vec::new(),
             col_rows: ColumnIndex::new(),
@@ -387,38 +574,21 @@ impl<F: FieldBuffer> Hybrid<F> {
             analysis: Analysis::new(),
             row_gen: Vec::new(),
             generation: 0,
-            release_lane: Vec::new(),
-            release_mask: Vec::new(),
-            release_factors: [Elem::<F>::ZERO; RELEASE_LANES],
-            release_acc: Vec::new(),
-            inactive_ord: Vec::new(),
-            edge_pair: Vec::new(),
-            edge_dirty: Vec::new(),
             inactivated_touch: Vec::new(),
             release_order: Vec::new(),
-            release_chunk_start: 0,
-            release_chunk_end: 0,
-            deferred_rhs_ops: Vec::new(),
-            rows: Vec::new(),
-            rhs: Vec::new(),
-            work_rows: Vec::new(),
-            work_rhs: Vec::new(),
-            inactivated_cols: Vec::new(),
-            col: Vec::new(),
             alive: Vec::new(),
             pivots: Vec::new(),
             inactive: Vec::new(),
             initial_inactive: initial_inactive.to_vec(),
             active_weight: Vec::new(),
-            edge_rows: Vec::new(),
-            edges: Vec::new(),
             active_of_pivot: Vec::new(),
             residual: Vec::new(),
             basis_rows: Vec::new(),
+            dense_p_rows: Vec::new(),
+            in_independent_set: Vec::new(),
             needed: Vec::new(),
+            determined: Vec::new(),
             schedule: Components::new(),
-            frozen_src: Vec::new(),
-            gather_scratch: Vec::new(),
             pivot_cols: Vec::new(),
             pivot_coeffs: Vec::new(),
             pivot_frozen: Vec::new(),
@@ -430,13 +600,25 @@ impl<F: FieldBuffer> Hybrid<F> {
             verify_rhs: Vec::new(),
             log: DeferredLog::new(),
             rank_ple: None,
-            solve_ple: None,
-            dense_rhs: None,
-            x_inactive: None,
+            compiled_dense: CompiledDenseFactors::new(),
+            dense_work: None,
             dense_kernel: None,
             dependencies: None,
-            solve_scratch: SolveScratch::new(),
         }
+    }
+
+    /// Reserves capacity for at least `additional_equations` more pushed
+    /// equations, payloads, and deferral metadata.
+    ///
+    /// Pre-sizing storage avoids incremental reallocations while pushing a
+    /// known batch of equations; it does not alter existing equations or
+    /// invalidate a cached coefficient analysis.
+    #[track_caller]
+    pub fn reserve(&mut self, additional_equations: usize) {
+        self.input.reserve(additional_equations);
+        self.rhs
+            .reserve(additional_equations.saturating_mul(self.sym_len));
+        self.deferred.reserve(additional_equations);
     }
 
     /// Adds a binary (all-ones) equation on the sorted, distinct `support`,
@@ -493,7 +675,7 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// Adds a field-valued equation that is **deferred**: excluded from
     /// sparse-phase scheduling and elimination, and released into the
     /// dense phase with its pivoted-column entries substituted out in one
-    /// time-ordered pass. Dense rows (HDPC-style bands) pay `O(entries +
+    /// reverse pivot pass. Dense rows (HDPC-style bands) pay `O(entries +
     /// fill)` once instead of one full-length merge per pivot they touch.
     ///
     /// Deferral changes the schedule, never the verdicts: rank,
@@ -533,7 +715,7 @@ impl<F: FieldBuffer> Hybrid<F> {
         equation: SparseEquation<'_, F>,
         deferred: bool,
     ) -> Result<(), PushError> {
-        if self.rows.len() >= MAX_EQUATIONS {
+        if self.input.len() >= MAX_EQUATIONS {
             return Err(PushError::EquationLimit);
         }
         let (support, coeffs, rhs) = match equation {
@@ -563,24 +745,16 @@ impl<F: FieldBuffer> Hybrid<F> {
         if rhs.len() != self.sym_len {
             return Err(PushError::PayloadLength(rhs.len()));
         }
-        let row = if let Some(coeffs) = coeffs {
-            let (cols, coeffs) = support
-                .iter()
-                .zip(coeffs)
-                .filter(|(_, coeff)| !coeff.is_zero())
-                .map(|(&col, &coeff)| (col, coeff))
-                .unzip();
-            Row::field(cols, coeffs)
+        if let Some(coeffs) = coeffs {
+            self.input.push_field(support, coeffs);
         } else if <F::Characteristic as fgf::prime::PrimeIdentity>::CHARACTERISTIC == 2 {
-            Row::binary(support.to_vec())
+            self.input.push_binary(support);
         } else {
-            Row::field(support.to_vec(), vec![Elem::<F>::ONE; support.len()])
-        };
-        self.rows.push(row);
+            self.input.push_ones(support);
+        }
         self.rhs.extend_from_slice(rhs);
         self.deferred.push(deferred);
         self.index_layout_dirty = true;
-        self.analysis.valid = false;
         Ok(())
     }
 
@@ -624,9 +798,9 @@ impl<F: FieldBuffer> Hybrid<F> {
     #[track_caller]
     pub fn replace_rhs(&mut self, row: usize, rhs: &[u8]) {
         assert!(
-            row < self.rows.len(),
+            row < self.input.len(),
             "Hybrid::replace_rhs: row {row} out of bounds for {} equations",
-            self.rows.len()
+            self.input.len()
         );
         assert_eq!(
             rhs.len(),
@@ -651,7 +825,9 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// [`Self::push_field_row`], without appending any equations in that case.
     #[track_caller]
     pub fn extend_equations<R: SparseEquationSource<F> + ?Sized>(&mut self, equations: &R) {
-        let (rows, bytes) = (self.rows.len(), self.rhs.len());
+        let cp = self.input.checkpoint();
+        let bytes = self.rhs.len();
+        let rows = cp.0;
         let (dirty, valid) = (self.index_layout_dirty, self.analysis.valid);
         let mut result = Ok(());
         equations.for_each_equation(&mut |equation| {
@@ -661,13 +837,53 @@ impl<F: FieldBuffer> Hybrid<F> {
         });
         if let Err(error) = result {
             // Report at the caller, outside the source's callback.
-            self.rows.truncate(rows);
+            self.input.truncate(cp);
             self.rhs.truncate(bytes);
             self.deferred.truncate(rows);
             self.index_layout_dirty = dirty;
             self.analysis.valid = valid;
             self.panic_push("Hybrid::extend_equations", error);
         }
+    }
+
+    /// Compiles the current equations' coefficient structure into an
+    /// immutable, `Send + Sync` [`HybridPlan`] independent of symbol length.
+    ///
+    /// Analyzes the pushed equations if no valid deferred analysis is cached,
+    /// leaving the cached analysis active for subsequent [`Self::resolve_into`]
+    /// or [`Self::compile_plan`] calls. Pushing further equations does not
+    /// affect an already-compiled plan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a dense coefficient or dependency work matrix exceeds matrix
+    /// capacity.
+    #[must_use]
+    #[track_caller]
+    pub fn compile_plan(&mut self) -> HybridPlan<F> {
+        let m = self.input.len();
+        if !self.analysis.valid || self.analysis.analyzed_rows != m {
+            self.analysis.valid = false;
+            self.analyze("Hybrid::compile_plan", true);
+            self.analysis.valid = true;
+            self.analysis.analyzed_rows = m;
+        }
+        let compiled_dense = self.compiled_dense.clone();
+        HybridPlan::from_analysis(PlanInputs {
+            cols: self.cols,
+            rank: self.analysis.stats.rank,
+            determined: &self.determined,
+            input: &self.input,
+            deferred_slot: &self.deferred_slot,
+            release_order: &self.release_order,
+            deferred_rhs_chunks: &self.deferred_rhs_chunks[..self.deferred_chunk_count],
+            log: &self.log,
+            pivots: &self.pivots,
+            basis_rows: &self.basis_rows,
+            in_independent_set: &self.in_independent_set,
+            work_rows: &self.work_rows,
+            compiled_dense,
+        })
     }
 
     /// Solves the system, matching a full dense [`Ple`] on rank,
@@ -730,10 +946,16 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// payloads changed through [`Self::replace_rhs`] only needs the
     /// payload pass.
     ///
-    /// The answer is the answer [`Self::solve_into`] would give. When no
-    /// usable analysis is cached — nothing solved yet, or a row pushed
-    /// since — this falls back to the full solve and caches the analysis
-    /// for the next call.
+    /// When a small batch of additional equations has been pushed onto an
+    /// already-analyzed system (such as streaming extra repair symbols after a
+    /// rank-deficient solve), this reduces only the new rows against the
+    /// existing sparse pivots and re-factors the small dense residual block
+    /// instead of rebuilding the sparse schedule from scratch. When no usable
+    /// analysis is cached — or when the residual block would grow too large —
+    /// it falls back to a full solve and caches the analysis for the next call.
+    ///
+    /// The answer matches [`Self::solve_into`] on rank, determinedness,
+    /// determined values, and consistency.
     ///
     /// # Errors
     ///
@@ -817,46 +1039,38 @@ impl<F: FieldBuffer> Hybrid<F> {
         )
     }
 
-    fn prepare_work(&mut self) {
-        let (n, m) = (self.cols, self.rows.len());
+    fn prepare_work(&mut self, defer: bool) {
+        let (n, m) = (self.cols, self.input.len());
         while self.work_rows.len() < m {
             self.work_rows.push(Row::empty());
         }
-        for (work, source) in self.work_rows.iter_mut().zip(&self.rows) {
-            work.reset_from(source);
+        for (r, work) in self.work_rows.iter_mut().enumerate().take(m) {
+            work.reset_from_input(self.input.row(r));
         }
         self.work_rows.truncate(m);
-        self.work_rhs.clear();
-        self.work_rhs.extend_from_slice(&self.rhs);
+        if !defer {
+            self.work_rhs.clear();
+            self.work_rhs.extend_from_slice(&self.rhs);
+        }
 
         self.col.clear();
         self.col.resize(n, Col::Active);
         self.alive.clear();
         self.alive.resize(m, true);
         self.deferred.resize(m, false);
+        self.deferred_slot.clear();
+        self.deferred_slot.resize(m, u32::MAX);
         for (r, &is_deferred) in self.deferred.iter().enumerate() {
             if is_deferred {
                 self.alive[r] = false;
             }
         }
-        // The lane store is sized, not cleared: every read is guarded by
-        // `release_mask` (which the release pass zeroes for itself) except
-        // the inactive columns the emit loop walks, and the release pass
-        // zeroes exactly those, so the lane store needs no per-solve memset.
-        if self.release_lane.len() < n {
-            self.release_lane
-                .resize(n, [Elem::<F>::ZERO; RELEASE_LANES]);
-        }
-        self.release_lane.truncate(n);
-        if self.release_mask.len() < n {
-            self.release_mask.resize(n, 0u64);
-        }
-        self.release_mask.truncate(n);
         self.inactive_ord.clear();
         self.inactive_ord.resize(n, RELEASE_NOT_INACTIVE);
-        self.deferred_rhs_ops.clear();
         self.active_weight.clear();
         self.active_weight.resize(m, 0);
+        self.in_independent_set.clear();
+        self.in_independent_set.resize(m, false);
         self.needed.clear();
         self.needed.resize(m, false);
         self.pivots.clear();
@@ -871,28 +1085,24 @@ impl<F: FieldBuffer> Hybrid<F> {
 
         // Active weights are maintained incrementally from here on: the
         // scheduling loop never recounts them. Rows change weight only
-        // when a merge rewrites them (recomputed in the pivot loop) or
-        // when a column they contain is inactivated (decremented then).
-        // Every live row also sits in the queue for its current weight,
-        // so minimum-weight selection is a queue scan, not a row scan.
+        // when a merge rewrites them or when a column they contain is
+        // inactivated. Every live row also sits in the queue for its current
+        // weight, so minimum-weight selection is a queue scan.
+        self.schedule.reset(n);
         self.bucket_pos.clear();
         self.bucket_pos.resize(m, 0);
         self.seed_weight_queues();
-        self.edge_pair.clear();
-        self.edge_pair.resize(m, (0, 0));
-        self.edge_dirty.clear();
-        self.edge_dirty.resize(m, true);
         self.inactivated_cols.clear();
         self.rebuild_column_index();
         self.row_gen.clear();
         self.row_gen.resize(m, 0);
         self.generation = 0;
-        self.edge_rows.clear();
-        self.edges.clear();
         self.active_of_pivot.clear();
         self.residual.clear();
         self.basis_rows.clear();
         self.log.clear();
+        self.deferred_chunk_count = 0;
+        self.release_order.clear();
 
         if self.pivot_cols.capacity() < n {
             self.pivot_cols
@@ -913,20 +1123,14 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// the initial span costs the maximum input weight, not the column
     /// count.
     fn seed_weight_queues(&mut self) {
-        let bucket_count = self
-            .rows
-            .iter()
-            .map(|row| row.cols.len() + 2)
-            .max()
-            .unwrap_or(2)
-            .min(self.cols.saturating_add(2));
+        let bucket_count = (self.input.max_weight() + 2).min(self.cols.saturating_add(2));
         for bucket in &mut self.weight_bucket {
             bucket.clear();
         }
         if self.weight_bucket.len() < bucket_count {
             self.weight_bucket.resize_with(bucket_count, Vec::new);
         }
-        for r in 0..self.rows.len() {
+        for r in 0..self.input.len() {
             if !self.alive[r] {
                 continue;
             }
@@ -935,6 +1139,9 @@ impl<F: FieldBuffer> Hybrid<F> {
             if weight > 0 {
                 self.bucket_pos[r] = self.weight_bucket[weight].len() as u32;
                 self.weight_bucket[weight].push(r as u32);
+                if weight == 2 {
+                    self.schedule.push_edge_row(r as u32);
+                }
             }
         }
     }
@@ -946,18 +1153,13 @@ impl<F: FieldBuffer> Hybrid<F> {
     /// coefficient lookup — which keeps the index append-only.
     ///
     /// Deferred rows are left out: they never pivot and never merge, so
-    /// listing them would only add probes the liveness check throws away —
-    /// at max `K` that is one entry per dense HDPC coefficient, in every
-    /// column.
+    /// listing them would only add probes the liveness check throws away.
     fn rebuild_column_index(&mut self) {
         let n = self.cols;
-        // The listed supports are a function of the pushed rows alone, so a
-        // second solve over the same system reuses the span layout — and
-        // the spans a merge grew last time, which is where they wanted to
-        // be. Only a pushed row invalidates it.
+        let m = self.input.len();
         if self.index_layout_dirty || !self.col_rows.covers(n) {
             self.col_rows.begin(n);
-            for r in 0..self.rows.len() {
+            for r in 0..m {
                 if !self.alive[r] {
                     continue;
                 }
@@ -970,7 +1172,7 @@ impl<F: FieldBuffer> Hybrid<F> {
         } else {
             self.col_rows.clear();
         }
-        for r in 0..self.rows.len() {
+        for r in 0..m {
             if !self.alive[r] {
                 continue;
             }
@@ -978,10 +1180,6 @@ impl<F: FieldBuffer> Hybrid<F> {
                 self.col_rows.place(column as usize, r as u32);
             }
         }
-    }
-
-    fn rhs_row(&self, r: usize) -> &[u8] {
-        &self.work_rhs[r * self.sym_len..(r + 1) * self.sym_len]
     }
 
     /// Gives the initially inactive columns the first frozen ordinals and
@@ -998,11 +1196,10 @@ impl<F: FieldBuffer> Hybrid<F> {
         if self.frozen_cols.is_empty() {
             return;
         }
-        let columns = &self.frozen_cols;
         let ordinals = &self.frozen_ord;
         for work in &mut self.work_rows {
             if work.binary {
-                work.freeze_from_list(columns, ordinals);
+                work.freeze_from_list(ordinals);
             }
         }
     }
@@ -1020,23 +1217,6 @@ impl<F: FieldBuffer> Hybrid<F> {
                 .filter(|&&c| self.col[c as usize] == Col::Active)
                 .count()
         }
-    }
-
-    /// `rhs[dst] += factor · rhs[src]` over the payload rows, one field AXPY.
-    ///
-    /// Callers eliminating against a pivot pass the negated elimination
-    /// factor, so the accumulation subtracts.
-    fn rhs_axpy(&mut self, dst: usize, src: usize, factor: Elem<F>) {
-        debug_assert_ne!(dst, src);
-        let sym = self.sym_len;
-        let (lo, hi) = if dst < src { (dst, src) } else { (src, dst) };
-        let (head, tail) = self.work_rhs.split_at_mut(hi * sym);
-        let (dst_s, src_s) = if dst < src {
-            (&mut head[lo * sym..lo * sym + sym], &tail[..sym])
-        } else {
-            (&mut tail[..sym], &head[lo * sym..lo * sym + sym])
-        };
-        crate::row_ops::mul_add::<F>(dst_s, factor, src_s);
     }
 
     #[track_caller]
@@ -1075,28 +1255,26 @@ impl<F: FieldBuffer> Hybrid<F> {
         }
         matrix
     }
-    fn solve_small<const K: usize>(&mut self) -> Result<(), crate::SingularError> {
-        debug_assert_eq!(self.inactive.len(), K);
-        debug_assert_eq!(self.basis_rows.len(), K);
-        let mut coefficients = SmallMatrix::<F, K>::zeros();
-        for (row_index, &source_row) in self.basis_rows.iter().enumerate() {
-            for (col_index, &column) in self.inactive.iter().enumerate() {
-                let ordinal = self.frozen_ord[column as usize];
-                coefficients.set(
-                    row_index,
-                    col_index,
-                    self.work_rows[source_row].get(column, ordinal),
-                );
-            }
+
+    fn ensure_matrix_unzeroed(
+        slot: &mut Option<Matrix<F>>,
+        rows: usize,
+        cols: usize,
+    ) -> &mut Matrix<F> {
+        let wrong_geometry = slot
+            .as_ref()
+            .is_none_or(|matrix| matrix.rows() != rows || matrix.cols() != cols);
+        if wrong_geometry {
+            *slot = Some(
+                Matrix::<F>::zeros(rows, cols)
+                    .expect("workspace geometry is bounded by validated geometry"),
+            );
         }
-        coefficients.solve_into(
-            self.dense_rhs.as_ref().expect("prepared"),
-            self.x_inactive.as_mut().expect("prepared"),
-        )
+        slot.as_mut().expect("initialized above")
     }
 
-    /// Solves, reusing the cached coefficient analysis when the pushed
-    /// equations have not changed since the last solve.
+    /// Solves, reusing or incrementally extending the cached coefficient
+    /// analysis when `reuse && defer` and an analysis is already cached.
     #[track_caller]
     fn run_into(
         &mut self,
@@ -1106,6 +1284,10 @@ impl<F: FieldBuffer> Hybrid<F> {
         values: &mut Matrix<F>,
         determined: &mut [bool],
     ) -> Result<SolveStats, InconsistentError> {
+        const MAX_INCREMENTAL_DELTA: usize = 64;
+        const MAX_INCREMENTAL_INACTIVE: usize = 128;
+        const MAX_INCREMENTAL_RESIDUAL: usize = 256;
+
         let n = self.cols;
         assert_eq!(
             values.rows(),
@@ -1126,77 +1308,225 @@ impl<F: FieldBuffer> Hybrid<F> {
             "{op}: determinedness has {} entries, expected {n}",
             determined.len()
         );
-        // The schedule, the reduced coefficients, the pivot list, the dense
-        // factorization, and the recorded payload operations are all
-        // functions of the pushed equations' *coefficients*. A solve after
-        // nothing but [`Self::replace_rhs`] replays them instead of
-        // recomputing them; a pushed row invalidates the lot.
-        let fresh = !(reuse && self.analysis.valid && defer);
-        if fresh {
+        let m = self.input.len();
+        if reuse && defer && self.analysis.valid {
+            if self.analysis.analyzed_rows < m {
+                let delta = m - self.analysis.analyzed_rows;
+                let can_extend = !self.pivots.is_empty()
+                    && delta <= MAX_INCREMENTAL_DELTA
+                    && self.inactive.len() <= MAX_INCREMENTAL_INACTIVE
+                    && self.residual.len() + delta <= MAX_INCREMENTAL_RESIDUAL;
+                self.analysis.valid = false;
+                if can_extend {
+                    self.extend_analysis(op);
+                } else {
+                    self.analyze(op, true);
+                }
+                self.analysis.valid = true;
+                self.analysis.analyzed_rows = m;
+            }
+        } else {
             self.analysis.valid = false;
             self.analyze(op, defer);
             self.analysis.valid = defer;
+            self.analysis.analyzed_rows = if defer { m } else { 0 };
         }
-        self.apply(defer, !fresh, values, determined)
+        self.apply(defer, values, determined)
     }
 
-    #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
+    /// Incrementally reduces equations `analyzed_rows..input.len()` against
+    /// the cached sparse pivots onto `self.inactive`, appends them to the
+    /// dense residual, and re-factors only the small dense residual block.
     #[track_caller]
-    fn analyze(&mut self, op: &str, defer: bool) {
-        let (n, m) = (self.cols, self.rows.len());
-        self.prepare_work();
-        let mut stats = SolveStats::default();
+    fn extend_analysis(&mut self, op: &str) {
+        let old_m = self.analysis.analyzed_rows;
+        let new_m = self.input.len();
+        debug_assert!(old_m < new_m);
 
-        // Sparse phase. Inactivation is a separate step: once a weight-r row
-        // is chosen, r-1 columns leave the active system, making that row a
-        // weight-one pivot on the next iteration. Active weights are
-        // maintained incrementally (initialized in `prepare_work`,
-        // recomputed on merge, decremented on inactivation) and never
-        // recounted here.
-        loop {
-            let mut min_weight = 0usize;
-            for weight in 1..self.weight_bucket.len() {
-                if !self.weight_bucket[weight].is_empty() {
-                    min_weight = weight;
-                    break;
-                }
+        while self.work_rows.len() < new_m {
+            self.work_rows.push(Row::empty());
+        }
+        self.alive.resize(new_m, true);
+        self.deferred_slot.resize(new_m, u32::MAX);
+
+        let prev_release_len = self.release_order.len();
+        for r in old_m..new_m {
+            self.deferred_slot[r] = self.release_order.len() as u32;
+            self.release_order.push(r);
+        }
+
+        let release_order = core::mem::take(&mut self.release_order);
+        let mut r1 = core::mem::take(&mut self.release_1);
+        let mut r16 = core::mem::take(&mut self.release_16);
+        let mut r64 = core::mem::take(&mut self.release_64);
+        for chunk in release_order[prev_release_len..].chunks(64) {
+            if chunk.len() == 1 {
+                self.release_deferred_chunk(&mut r1, chunk);
+            } else if chunk.len() <= 16 {
+                self.release_deferred_chunk(&mut r16, chunk);
+            } else {
+                self.release_deferred_chunk(&mut r64, chunk);
             }
-            if min_weight == 0 {
+        }
+        self.release_1 = r1;
+        self.release_16 = r16;
+        self.release_64 = r64;
+        self.release_order = release_order;
+
+        for r in old_m..new_m {
+            self.residual.push(r);
+        }
+        self.analysis.stats.deferred_rows += new_m - old_m;
+
+        // Fast rank-1 LU update: incorporate each newly reduced row into the
+        // existing `rank_ple` factors in place when a spare row slot exists
+        // (always true for square/overdetermined rank-deficient systems),
+        // skipping dense work completely if the dense block is already full
+        // rank, and falling back to full residual factorization only when an
+        // underdetermined `rank_ple` has no spare row slot.
+        let g = self.inactive.len();
+        self.in_independent_set.resize(new_m, false);
+        self.needed.resize(new_m, false);
+
+        let mut dense_rank = self.analysis.dense_rank;
+        let mut rank_changed = false;
+        let mut need_full_factor = false;
+
+        for r in old_m..new_m {
+            if dense_rank == g {
                 break;
             }
+            let can_update = self
+                .rank_ple
+                .as_ref()
+                .is_some_and(|ple| dense_rank < ple.rows() && dense_rank < ple.cols());
+            if !can_update {
+                need_full_factor = true;
+                break;
+            }
+            let work = &self.work_rows[r];
+            let inactive_ord = &self.inactive_ord;
+            let extended = self
+                .rank_ple
+                .as_mut()
+                .expect("checked above")
+                .try_extend_row(|view, target_row| {
+                    debug_assert!(!work.binary);
+                    for (&column, &coefficient) in work.cols.iter().zip(&work.coeffs) {
+                        let j = inactive_ord[column as usize];
+                        debug_assert_ne!(j, RELEASE_NOT_INACTIVE);
+                        view.set(target_row, j as usize, coefficient);
+                    }
+                });
+            if extended {
+                dense_rank += 1;
+                self.dense_p_rows.push(r as u32);
+                self.basis_rows.push(r);
+                self.in_independent_set[r] = true;
+                rank_changed = true;
+            }
+        }
 
+        if need_full_factor {
+            dense_rank = self.factor_dense_residual(op);
+        } else if rank_changed {
+            let free = g - dense_rank;
+            if free != 0
+                && let Err(error) = Matrix::<F>::geometry(self.cols, free)
+            {
+                panic!("{op}: dense dependency matrix: {error}");
+            }
+            let rank_ple = self.rank_ple.as_ref().expect("prepared");
+            self.compiled_dense
+                .reset_from_lu(rank_ple, &self.dense_p_rows, &self.inactive);
+            self.compute_determined(dense_rank);
+        }
+        self.analysis.stats.rank = self.pivots.len() + dense_rank;
+        self.analysis.dense_rank = dense_rank;
+    }
+
+    #[track_caller]
+    fn analyze(&mut self, op: &str, defer: bool) {
+        let m = self.input.len();
+        self.prepare_work(defer);
+        let mut stats = SolveStats::default();
+
+        self.run_sparse_phase(defer, &mut stats);
+
+        for (column, state) in self.col.iter_mut().enumerate() {
+            if *state == Col::Active {
+                *state = Col::Inactive;
+                self.inactive.push(column as u32);
+            }
+        }
+        self.inactive.sort_unstable();
+        for (ordinal, &column) in self.inactive.iter().enumerate() {
+            self.inactive_ord[column as usize] = ordinal as u32;
+        }
+        self.frozen_slot.clear();
+        self.frozen_slot.reserve(self.frozen_cols.len());
+        for &column in &self.frozen_cols {
+            let slot = self.inactive_ord[column as usize];
+            debug_assert_ne!(slot, RELEASE_NOT_INACTIVE, "a frozen column is inactive");
+            self.frozen_slot.push(slot);
+        }
+        stats.inactivations = self.inactive.len();
+        stats.initial_inactivations = self.initial_inactive.len();
+        stats.deferred_rows = self.deferred.iter().filter(|&&d| d).count();
+
+        self.release_deferred();
+
+        // Order residual rows with packed binary rows first so PLE pivots on
+        // sparse unit rows before dense field or released-deferred rows.
+        for r in 0..m {
+            if self.alive[r] && self.work_rows[r].binary {
+                self.residual.push(r);
+            }
+        }
+        for r in 0..m {
+            if self.alive[r] && !self.work_rows[r].binary {
+                self.residual.push(r);
+            }
+        }
+
+        let dense_rank = self.factor_dense_residual(op);
+        stats.rank = self.pivots.len() + dense_rank;
+        self.analysis.dense_rank = dense_rank;
+        self.analysis.stats = stats;
+    }
+
+    fn run_sparse_phase(&mut self, defer: bool, stats: &mut SolveStats) {
+        // Active weights are maintained incrementally (initialized in
+        // `prepare_work`, recomputed on merge, decremented on inactivation)
+        // and never recounted here.
+        while let Some(min_weight) =
+            (1..self.weight_bucket.len()).find(|&weight| !self.weight_bucket[weight].is_empty())
+        {
             let pivot_row = if min_weight == 2 {
-                self.edge_rows.clear();
-                self.edges.clear();
-                for &r in &self.weight_bucket[2] {
-                    let r = r as usize;
-                    // Edges are cached per row and re-extracted only when
-                    // the row's support or weight changed since its last
-                    // use — most weight-two rows are stable across
-                    // consecutive peeling steps.
-                    if self.edge_dirty[r] {
-                        let mut found = [0u32; 2];
-                        let mut seen = 0;
-                        for &c in &self.work_rows[r].cols {
-                            if self.col[c as usize] == Col::Active {
-                                found[seen] = c;
-                                seen += 1;
-                                if seen == 2 {
-                                    break;
+                let work_rows = &self.work_rows;
+                let cols = &self.col;
+                let alive = &self.alive;
+                let active_weight = &self.active_weight;
+                self.schedule
+                    .largest_component_edge(
+                        |r| {
+                            let mut found = [0u32; 2];
+                            let mut seen = 0;
+                            for &c in &work_rows[r as usize].cols {
+                                if cols[c as usize] == Col::Active {
+                                    found[seen] = c;
+                                    seen += 1;
+                                    if seen == 2 {
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        self.edge_pair[r] = (found[0], found[1]);
-                        self.edge_dirty[r] = false;
-                    }
-                    self.edge_rows.push(r);
-                    self.edges.push(self.edge_pair[r]);
-                }
-                let edge = self
-                    .schedule
-                    .largest_component_edge(&self.edges, n)
-                    .expect("a weight-two row exists");
-                self.edge_rows[edge]
+                            (seen == 2).then_some((found[0], found[1]))
+                        },
+                        |c| cols[c as usize] == Col::Active,
+                        |r| alive[r as usize] && active_weight[r as usize] == 2,
+                    )
+                    .expect("a weight-two row exists")
             } else {
                 self.weight_bucket[min_weight][0] as usize
             };
@@ -1225,175 +1555,132 @@ impl<F: FieldBuffer> Hybrid<F> {
             self.col[pivot_col as usize] = Col::Pivoted;
             self.alive[pivot_row] = false;
             self.bucket_move(pivot_row, 0);
+            self.eliminate_pivot_row(pivot_row, pivot_col, defer, stats);
+        }
+    }
 
-            self.pivot_cols.clear();
-            self.pivot_coeffs.clear();
-            self.pivot_frozen.clear();
-            self.pivot_gathered = false;
-            self.pivot_cols
-                .extend_from_slice(&self.work_rows[pivot_row].cols);
-            if self.work_rows[pivot_row].binary {
-                self.pivot_frozen
-                    .extend_from_slice(&self.work_rows[pivot_row].frozen);
-            } else {
-                self.pivot_coeffs
-                    .extend_from_slice(&self.work_rows[pivot_row].coeffs);
+    fn eliminate_pivot_row(
+        &mut self,
+        pivot_row: usize,
+        pivot_col: u32,
+        defer: bool,
+        stats: &mut SolveStats,
+    ) {
+        self.pivot_cols.clear();
+        self.pivot_coeffs.clear();
+        self.pivot_frozen.clear();
+        self.pivot_gathered = false;
+        self.pivot_cols
+            .extend_from_slice(&self.work_rows[pivot_row].cols);
+        if self.work_rows[pivot_row].binary {
+            self.pivot_frozen
+                .extend_from_slice(&self.work_rows[pivot_row].frozen);
+        } else {
+            self.pivot_coeffs
+                .extend_from_slice(&self.work_rows[pivot_row].coeffs);
+        }
+        let pivot_binary = self.work_rows[pivot_row].binary;
+        let pivot_inv = self.work_rows[pivot_row].get(pivot_col, NOT_FROZEN).inv();
+        self.pivots.push((pivot_row, pivot_col, pivot_inv));
+        let singleton = pivot_binary && self.pivot_cols.len() == 1;
+        debug_assert!(!singleton || self.pivot_cols[0] == pivot_col);
+
+        self.generation += 1;
+        let generation = self.generation;
+        let column = pivot_col as usize;
+        let listed = self.col_rows.len(column);
+        for k in 0..listed {
+            let r = self.col_rows.entry(column, k) as usize;
+            if self.row_gen[r] == generation {
+                continue;
             }
-            let pivot_binary = self.work_rows[pivot_row].binary;
-            let pivot_inv = self.work_rows[pivot_row].get(pivot_col, NOT_FROZEN).inv();
-            self.pivots.push((pivot_row, pivot_col, pivot_inv));
-            // A packed pivot whose active list is the pivot column alone
-            // takes the fused path: its destinations need one search, not a
-            // full support merge. Weight-one selection makes this the shape
-            // of nearly every pivot in a peeling schedule.
-            let singleton = pivot_binary && self.pivot_cols.len() == 1;
-            debug_assert!(!singleton || self.pivot_cols[0] == pivot_col);
-
-            self.generation += 1;
-            let generation = self.generation;
-            let column = pivot_col as usize;
-            let listed = self.col_rows.len(column);
-            for k in 0..listed {
-                let r = self.col_rows.entry(column, k) as usize;
-                if self.row_gen[r] == generation {
-                    continue; // duplicate listing (re-added entry)
-                }
-                self.row_gen[r] = generation;
-                if !self.alive[r] {
+            self.row_gen[r] = generation;
+            if !self.alive[r] {
+                continue;
+            }
+            let factor;
+            let merged_weight;
+            if singleton && self.work_rows[r].binary {
+                if !self.work_rows[r].eliminate_singleton(pivot_col, &self.pivot_frozen) {
                     continue;
                 }
-                let factor;
-                let merged_weight;
-                if singleton && self.work_rows[r].binary {
-                    if !self.work_rows[r].eliminate_singleton(pivot_col, &self.pivot_frozen) {
-                        continue; // stale listing (cancelled entry)
-                    }
-                    factor = Elem::<F>::ONE;
-                    merged_weight = self.work_rows[r].cols.len();
+                factor = Elem::<F>::ONE;
+                merged_weight = self.work_rows[r].cols.len();
+            } else {
+                let entry = self.work_rows[r].get(pivot_col, NOT_FROZEN);
+                if entry.is_zero() {
+                    continue;
+                }
+                factor = entry.mul(pivot_inv).neg();
+                merged_weight = if self.work_rows[r].binary && pivot_binary && factor.is_one() {
+                    self.work_rows[r].axpy_xor_parts(
+                        &self.pivot_cols,
+                        &self.pivot_frozen,
+                        &mut self.merge,
+                        |added| {
+                            self.col_rows.push(added as usize, r as u32);
+                        },
+                        |c| self.col[c as usize] == Col::Active,
+                    )
                 } else {
-                    let entry = self.work_rows[r].get(pivot_col, NOT_FROZEN);
-                    if entry.is_zero() {
-                        continue; // stale listing (cancelled entry)
+                    if pivot_binary && !self.pivot_gathered {
+                        self.gather_pivot_all_cols();
+                        self.pivot_gathered = true;
                     }
-                    // The update subtracts `factor · pivot_row`; the AXPY
-                    // primitives accumulate, so the factor carries the sign.
-                    factor = entry.mul(pivot_inv).neg();
-                    merged_weight = if self.work_rows[r].binary && pivot_binary && factor.is_one() {
-                        // The hot GF(2) combination: active lists XOR, frozen
-                        // words XOR wholesale.
-                        self.work_rows[r].axpy_xor_parts(
-                            &self.pivot_cols,
-                            &self.pivot_frozen,
-                            &mut self.merge,
-                            |added| {
-                                // The merge widened this row's support; index
-                                // the new columns so their future pivots find
-                                // it.
-                                self.col_rows.push(added as usize, r as u32);
-                            },
-                            |c| self.col[c as usize] == Col::Active,
-                        )
+                    if self.work_rows[r].binary && self.work_rows[r].materialize(&self.frozen_cols)
+                    {
+                        stats.widenings += 1;
+                    }
+                    let src_cols = if pivot_binary {
+                        &self.pivot_all_cols
                     } else {
-                        // Cold path: a widened destination or a non-unit
-                        // factor. A packed source needs its full sorted
-                        // support flat.
-                        if pivot_binary && !self.pivot_gathered {
-                            self.gather_pivot_all_cols();
-                            self.pivot_gathered = true;
-                        }
-                        if self.work_rows[r].binary
-                            && self.work_rows[r].materialize(&self.frozen_cols)
-                        {
-                            stats.widenings += 1;
-                        }
-                        let src_cols = if pivot_binary {
-                            &self.pivot_all_cols
-                        } else {
-                            &self.pivot_cols
-                        };
-                        let (_, weight) = self.work_rows[r].axpy_coeffs_slices(
-                            factor,
-                            src_cols,
-                            &self.pivot_coeffs,
-                            pivot_binary,
-                            &mut self.merge,
-                            |added| {
-                                self.col_rows.push(added as usize, r as u32);
-                            },
-                            |c| self.col[c as usize] == Col::Active,
-                        );
-                        weight
+                        &self.pivot_cols
                     };
-                }
-                // The merge rewrote the row's support: its cached edge
-                // (if any) is stale even when the active weight is not.
-                self.edge_dirty[r] = true;
-                self.bucket_move(r, merged_weight);
-                self.log.record(r as u32, pivot_row as u32, factor);
-                if !defer {
-                    self.rhs_axpy(r, pivot_row, factor);
-                    stats.row_ops += 1;
-                }
+                    let (_, weight) = self.work_rows[r].axpy_coeffs_slices(
+                        factor,
+                        src_cols,
+                        &self.pivot_coeffs,
+                        pivot_binary,
+                        &mut self.merge,
+                        |added| {
+                            self.col_rows.push(added as usize, r as u32);
+                        },
+                        |c| self.col[c as usize] == Col::Active,
+                    );
+                    weight
+                };
+            }
+            self.bucket_move(r, merged_weight);
+            self.log.record(r as u32, pivot_row as u32, factor);
+            if !defer {
+                row_axpy::<F>(&mut self.work_rhs, self.sym_len, r, pivot_row, factor);
+                stats.row_ops += 1;
             }
         }
+    }
 
-        for (column, state) in self.col.iter_mut().enumerate() {
-            if *state == Col::Active {
-                *state = Col::Inactive;
-                self.inactive.push(column as u32);
-            }
-        }
-        self.inactive.sort_unstable();
-        for (ordinal, &column) in self.inactive.iter().enumerate() {
-            self.inactive_ord[column as usize] = ordinal as u32;
-        }
-        // Frozen ordinals name inactivated columns, so their ordinal space
-        // maps straight into the dense block. Both the release substitution
-        // and back-substitution read pivot supports through this table
-        // instead of the column round trip.
-        self.frozen_slot.clear();
-        self.frozen_slot.reserve(self.frozen_cols.len());
-        for &column in &self.frozen_cols {
-            let slot = self.inactive_ord[column as usize];
-            debug_assert_ne!(slot, RELEASE_NOT_INACTIVE, "a frozen column is inactive");
-            self.frozen_slot.push(slot);
-        }
-        stats.inactivations = self.inactive.len();
-        stats.initial_inactivations = self.initial_inactive.len();
-        stats.deferred_rows = self.deferred.iter().filter(|&&d| d).count();
-        // Release deferred rows into the residual: substitute out their
-        // pivoted-column entries in pivot-time order (their right-hand
-        // sides are applied after the deferred payload replay below).
-        self.release_deferred();
-        self.residual.extend((0..m).filter(|&r| self.alive[r]));
-
-        // Rank the residual coefficient block first. Its row profile is the
-        // exact independent subset whose payloads the dense solve needs.
-        let g = self.inactive.len();
+    #[track_caller]
+    fn factor_dense_residual(&mut self, op: &str) -> usize {
+        let (n, g) = (self.cols, self.inactive.len());
         {
             let rank_ple = Self::prepare_ple(op, &mut self.rank_ple, self.residual.len(), g);
+            let residual = &self.residual;
+            let work_rows = &self.work_rows;
+            let frozen_slot = &self.frozen_slot;
+            let inactive_ord = &self.inactive_ord;
             rank_ple.redecompose(|matrix| {
-                for (i, &row) in self.residual.iter().enumerate() {
-                    for (j, &column) in self.inactive.iter().enumerate() {
-                        let ordinal = self.frozen_ord[column as usize];
-                        let coefficient = self.work_rows[row].get(column, ordinal);
-                        if !coefficient.is_zero() {
-                            matrix.set(i, j, coefficient);
-                        }
-                    }
-                }
+                fill_dense_view(residual, work_rows, frozen_slot, inactive_ord, matrix);
             });
         }
         let dense_rank = self.rank_ple.as_ref().expect("prepared").rank();
-        // The dependency lift can be wider than the residual block is tall.
-        // Check it before applying payloads to caller-owned outputs. It also
-        // bounds the inactive kernel, which has the same width and fewer rows.
         let free = g - dense_rank;
         if free != 0
             && let Err(error) = Matrix::<F>::geometry(n, free)
         {
             panic!("{op}: dense dependency matrix: {error}");
         }
+        let m = self.input.len();
+        self.basis_rows.clear();
         self.basis_rows.extend(
             self.rank_ple
                 .as_ref()
@@ -1403,297 +1690,306 @@ impl<F: FieldBuffer> Hybrid<F> {
                 .map(|&i| self.residual[i]),
         );
 
+        self.in_independent_set.clear();
+        self.in_independent_set.resize(m, false);
+        self.needed.clear();
+        self.needed.resize(m, false);
         for &(row, _, _) in &self.pivots {
-            self.needed[row] = true;
+            self.in_independent_set[row] = true;
         }
         for &row in &self.basis_rows {
-            self.needed[row] = true;
+            self.in_independent_set[row] = true;
+            if self.deferred_slot[row] == u32::MAX {
+                self.needed[row] = true;
+            }
         }
-        // Solve only the independent residual rows over the inactive columns.
-        // The compact path covers square, full-rank blocks up to its
-        // supported order, selected on the comparison recorded in
-        // `BENCHMARKS.md`; the general decomposition handles wider,
-        // deficient, or rectangular blocks. The compact-block crossover is
-        // an algorithm selection measured on the octet presentations (see
-        // `BENCHMARKS.md`), gated on the exact measured types — not on
-        // `F::BYTES == 1`.
-        let use_small =
-            crate::blocking::is_measured_octet::<F>() && g <= 64 && self.basis_rows.len() == g;
-        // A full-row-rank residual block *is* its own independent subset, so
-        // the rank decomposition already factors exactly the rows the solve
-        // needs: assembling and eliminating them a second time reproduces it
-        // entry for entry. Only a residual with dependent rows needs the
-        // narrower matrix.
-        let reuse_rank = dense_rank == self.residual.len();
-        if !use_small && !reuse_rank {
-            let solve_ple = Self::prepare_ple(op, &mut self.solve_ple, self.basis_rows.len(), g);
-            solve_ple.redecompose(|matrix| {
-                for (i, &row) in self.basis_rows.iter().enumerate() {
-                    for (j, &column) in self.inactive.iter().enumerate() {
-                        let ordinal = self.frozen_ord[column as usize];
-                        let coefficient = self.work_rows[row].get(column, ordinal);
-                        if !coefficient.is_zero() {
-                            matrix.set(i, j, coefficient);
-                        }
-                    }
-                }
-            });
-            debug_assert_eq!(solve_ple.rank(), dense_rank);
+        for op_entry in self.log.ops().iter().rev() {
+            if self.needed[op_entry.dst as usize] {
+                self.needed[op_entry.src as usize] = true;
+            }
         }
-        self.analysis.dense_rank = dense_rank;
-        self.analysis.use_small = use_small;
-        self.analysis.reuse_rank = reuse_rank;
-        self.analysis.stats = stats;
+
+        let rank_ple = self.rank_ple.as_ref().expect("prepared");
+        self.dense_p_rows.clear();
+        self.dense_p_rows
+            .extend(self.residual.iter().map(|&r| r as u32));
+        rank_ple.p_perm().apply(&mut self.dense_p_rows);
+        self.dense_p_rows.truncate(dense_rank);
+
+        self.compiled_dense
+            .reset_from_lu(rank_ple, &self.dense_p_rows, &self.inactive);
+        self.compute_determined(dense_rank);
+        dense_rank
     }
 
-    /// Applies the payloads through the cached analysis: the recorded row
-    /// operations, the dense solve, back-substitution, the kernel lift, and
-    /// the consistency check of every row outside the independent set.
-    #[allow(clippy::too_many_lines, clippy::needless_range_loop)]
-    fn apply(
+    fn compute_determined(&mut self, dense_rank: usize) {
+        let (n, g) = (self.cols, self.inactive.len());
+        let free = g - dense_rank;
+        if free == 0 {
+            self.determined.clear();
+            self.determined.resize(n, true);
+            return;
+        }
+        Self::prepare_matrix(&mut self.dense_kernel, g, free);
+        let dense_ple = self.rank_ple.as_ref().expect("prepared");
+        dense_ple.right_kernel_into(self.dense_kernel.as_mut().expect("prepared"));
+        Self::prepare_matrix(&mut self.dependencies, n, free);
+        let dense_kernel = self.dense_kernel.as_ref().expect("prepared");
+        let dependencies = self.dependencies.as_mut().expect("prepared");
+        for (j, &column) in self.inactive.iter().enumerate() {
+            dependencies
+                .row_mut(column as usize)
+                .copy_from_slice(dense_kernel.row(j));
+        }
+        // Forward original-row kernel lift: every input pivot row `p_t` has
+        // support contained in `{c_0..c_t} U inactive`.
+        for &(row, pivot_col, pivot_inv) in &self.pivots {
+            let source = self.input.row(row);
+            let piv = pivot_col as usize;
+            if source.binary {
+                for &column in source.cols {
+                    if column != pivot_col {
+                        let (dst, src) = dependencies.two_live_rows(piv, column as usize);
+                        ops::add_assign::<F>(dst, src);
+                    }
+                }
+            } else {
+                for (&column, &coeff) in source.cols.iter().zip(source.coeffs) {
+                    if column != pivot_col {
+                        let (dst, src) = dependencies.two_live_rows(piv, column as usize);
+                        crate::row_ops::mul_add::<F>(dst, coeff.neg(), src);
+                    }
+                }
+            }
+            if !pivot_inv.is_one() {
+                ops::mul_assign::<F>(dependencies.row_mut(piv), pivot_inv);
+            }
+        }
+        #[cfg(debug_assertions)]
+        for r in 0..self.input.len() {
+            let source = self.input.row(r);
+            for basis in 0..free {
+                let mut sum = Elem::<F>::ZERO;
+                for &column in source.cols {
+                    let coefficient = source.get(column);
+                    sum = sum.add(coefficient.mul(dependencies.get(column as usize, basis)));
+                }
+                debug_assert!(sum.is_zero(), "lifted dependency is not in the kernel");
+            }
+        }
+        self.determined.clear();
+        self.determined.reserve(n);
+        for column in 0..n {
+            self.determined
+                .push(ops::is_zero::<F>(dependencies.row(column)));
+        }
+    }
+
+    fn replay_deferred_log(
         &mut self,
         defer: bool,
-        replayed: bool,
         values: &mut Matrix<F>,
-        determined: &mut [bool],
-    ) -> Result<SolveStats, InconsistentError> {
-        let (n, g) = (self.cols, self.inactive.len());
-        let dense_rank = self.analysis.dense_rank;
-        let (use_small, reuse_rank) = (self.analysis.use_small, self.analysis.reuse_rank);
-        let mut stats = self.analysis.stats;
-        for row in 0..n {
-            values.row_mut(row).fill(0);
-        }
-        determined.fill(false);
-        if replayed {
-            // The analysis left the working payloads reduced; a replay
-            // starts them over from the pushed right-hand sides.
-            self.work_rhs.clear();
-            self.work_rhs.extend_from_slice(&self.rhs);
+        stats: &mut SolveStats,
+    ) -> bool {
+        let (n, m) = (self.cols, self.input.len());
+        let work_in_values =
+            defer && self.sym_len > 0 && self.needed[n.min(m)..m].iter().all(|&need| !need);
+        if work_in_values {
+            let limit = n.min(m);
+            if values.is_identity_map() {
+                let pitch = values.pitch();
+                let region = values.region_mut();
+                for r in 0..limit {
+                    if self.needed[r] {
+                        let dst_start = r * pitch;
+                        let src_start = r * self.sym_len;
+                        region[dst_start..dst_start + self.sym_len]
+                            .copy_from_slice(&self.rhs[src_start..src_start + self.sym_len]);
+                    }
+                }
+                for index in 0..self.log.ops().len() {
+                    let op = self.log.ops()[index];
+                    if self.needed[op.dst as usize] {
+                        row_axpy_pitched::<F>(
+                            region,
+                            pitch,
+                            self.sym_len,
+                            op.dst as usize,
+                            op.src as usize,
+                            op.factor,
+                        );
+                        stats.row_ops += 1;
+                    }
+                }
+            } else {
+                for r in 0..limit {
+                    if self.needed[r] {
+                        let start = r * self.sym_len;
+                        values
+                            .row_mut(r)
+                            .copy_from_slice(&self.rhs[start..start + self.sym_len]);
+                    }
+                }
+                for index in 0..self.log.ops().len() {
+                    let op = self.log.ops()[index];
+                    if self.needed[op.dst as usize] {
+                        let (dst, src) = values.two_live_rows(op.dst as usize, op.src as usize);
+                        crate::row_ops::mul_add::<F>(dst, op.factor, src);
+                        stats.row_ops += 1;
+                    }
+                }
+            }
+            return true;
         }
         if defer {
+            self.work_rhs.resize(m * self.sym_len, 0);
+            for r in 0..m {
+                if self.needed[r] {
+                    let start = r * self.sym_len;
+                    let end = start + self.sym_len;
+                    self.work_rhs[start..end].copy_from_slice(&self.rhs[start..end]);
+                }
+            }
             for index in 0..self.log.ops().len() {
                 let op = self.log.ops()[index];
                 if self.needed[op.dst as usize] {
-                    self.rhs_axpy(op.dst as usize, op.src as usize, op.factor);
+                    row_axpy::<F>(
+                        &mut self.work_rhs,
+                        self.sym_len,
+                        op.dst as usize,
+                        op.src as usize,
+                        op.factor,
+                    );
                     stats.row_ops += 1;
                 }
             }
         }
-        // Deferred rows' right-hand sides combine the (now final) pivot
-        // row payloads with the factors collected at release.
-        for index in 0..self.deferred_rhs_ops.len() {
-            let (dst, src, factor) = self.deferred_rhs_ops[index];
-            self.rhs_axpy(dst as usize, src as usize, factor);
-            stats.row_ops += 1;
+        false
+    }
+
+    /// Applies the payloads through the cached analysis: the needed log
+    /// operations, the deferred RHS chunks, the compiled dense factors,
+    /// forward original-row back-substitution, and consistency verification.
+    fn apply(
+        &mut self,
+        defer: bool,
+        values: &mut Matrix<F>,
+        determined: &mut [bool],
+    ) -> Result<SolveStats, InconsistentError> {
+        let dense_rank = self.analysis.dense_rank;
+        let mut stats = self.analysis.stats;
+        determined.copy_from_slice(&self.determined);
+
+        let work_in_values = self.replay_deferred_log(defer, values, &mut stats);
+
+        let total_deferred = self.release_order.len();
+        if total_deferred > 0 && self.sym_len > 0 {
+            self.deferred_rhs.resize(total_deferred * self.sym_len, 0);
+            let mut offset = 0usize;
+            for chunk in &self.deferred_rhs_chunks[..self.deferred_chunk_count] {
+                let rows = chunk.lanes.len();
+                let end = offset + rows;
+                let slab = &mut self.deferred_rhs[offset * self.sym_len..end * self.sym_len];
+                chunk.replay(self.sym_len, slab, |r| {
+                    Some(&self.rhs[r * self.sym_len..(r + 1) * self.sym_len])
+                });
+                stats.row_ops += chunk.nonzero_ops;
+                offset = end;
+            }
         }
+
         {
-            let dense_rhs =
-                Self::prepare_matrix(&mut self.dense_rhs, self.basis_rows.len(), self.sym_cols);
-            for (i, &row) in self.basis_rows.iter().enumerate() {
-                let start = row * self.sym_len;
-                dense_rhs
-                    .row_mut(i)
-                    .copy_from_slice(&self.work_rhs[start..start + self.sym_len]);
+            let dense_work =
+                Self::ensure_matrix_unzeroed(&mut self.dense_work, dense_rank, self.sym_cols);
+            for (i, &orig_row) in self.compiled_dense.p_rows().iter().enumerate() {
+                let r = orig_row as usize;
+                let dst = dense_work.row_mut(i);
+                if self.deferred_slot[r] != u32::MAX {
+                    let slot = self.deferred_slot[r] as usize;
+                    let start = slot * self.sym_len;
+                    dst.copy_from_slice(&self.deferred_rhs[start..start + self.sym_len]);
+                } else if work_in_values {
+                    dst.copy_from_slice(values.row(r));
+                } else {
+                    let start = r * self.sym_len;
+                    dst.copy_from_slice(&self.work_rhs[start..start + self.sym_len]);
+                }
             }
-        }
-        Self::prepare_matrix(&mut self.x_inactive, g, self.sym_cols);
-        if use_small {
-            dispatch_small_solve!(self, g;
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-                32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-                47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
-                62, 63, 64
-            );
-        } else {
-            let dense_ple = if reuse_rank {
-                self.rank_ple.as_ref()
-            } else {
-                self.solve_ple.as_ref()
-            }
-            .expect("prepared");
-            dense_ple
-                .solve_into(
-                    self.dense_rhs.as_ref().expect("prepared"),
-                    self.x_inactive.as_mut().expect("prepared"),
-                    &mut self.solve_scratch,
-                )
-                .expect("independent dense basis is consistent");
+            self.compiled_dense
+                .solve_into_values(dense_work, &mut self.verify_rhs, values);
         }
 
-        let x_inactive = self.x_inactive.as_ref().expect("prepared");
-        for (j, &column) in self.inactive.iter().enumerate() {
-            values
-                .row_mut(column as usize)
-                .copy_from_slice(x_inactive.row(j));
-        }
-        // Frozen ordinal → u32 byte offset of that column's dense-block row.
-        // Every back-substituted source resolves through this table, so the
-        // row-map lookup and pitch multiply are paid once per column instead
-        // of once per entry, and the gather kernel reads the offset table
-        // directly instead of staged fat pointers.
-        let mut frozen_src = core::mem::take(&mut self.frozen_src);
-        frozen_src.clear();
-        frozen_src.reserve(self.frozen_slot.len());
-        let mut offsets_fit = true;
-        for &slot in &self.frozen_slot {
-            if let Ok(offset) = u32::try_from(x_inactive.row_offset(slot as usize)) {
-                frozen_src.push(offset);
-            } else {
-                offsets_fit = false;
-                break;
-            }
-        }
-        self.frozen_src = frozen_src;
-        // Offsets beyond `u32` are a representation limit, not an error: the
-        // fallback reads the same inactive rows through `values` directly.
-        let frozen_src = offsets_fit.then_some(&self.frozen_src[..]);
+        let offsets_fit = values.row_offsets_fit_u32();
+        self.forward_back_substitute(values, offsets_fit);
+        self.verify_equations(values, offsets_fit)?;
 
-        // The gather folds the packed rows' frozen supports — every
-        // coefficient one, so the fold is a raw XOR with the destination
-        // row held in vector registers across the whole support. The
-        // ordinal scratch is a persistent field: a solve allocates nothing
-        // once its first pivots have sized it.
-        let dense_region = x_inactive.region();
-        let mut gather = core::mem::take(&mut self.gather_scratch);
-        for &(row, pivot_col, pivot_inv) in self.pivots.iter().rev() {
-            values
-                .row_mut(pivot_col as usize)
-                .copy_from_slice(self.rhs_row(row));
-            let work_row = &self.work_rows[row];
-            if work_row.binary {
-                // A packed pivot row carries unit coefficients, its pivot
-                // column, and frozen bits over inactivated columns only —
-                // every one of which is a row of the dense block, already
-                // final. Reading them there instead of back through `values`
-                // costs one table lookup per entry and needs no aliasing
-                // split: the two matrices are disjoint.
-                Self::back_substitute_packed_row(
+        Ok(stats)
+    }
+
+    fn forward_back_substitute(&mut self, values: &mut Matrix<F>, offsets_fit: bool) {
+        for &(row, pivot_col, pivot_inv) in &self.pivots {
+            let source = self.input.row(row);
+            let rhs_slice = &self.rhs[row * self.sym_len..(row + 1) * self.sym_len];
+            let piv = pivot_col as usize;
+            if source.binary {
+                debug_assert!(source.cols.contains(&pivot_col));
+                back_substitute_binary_row(
                     values,
-                    pivot_col,
-                    work_row,
-                    &self.frozen_cols,
-                    frozen_src,
-                    &mut gather,
-                    dense_region,
+                    piv,
+                    Some(rhs_slice),
+                    source.cols,
+                    source.cols.len().saturating_sub(1),
+                    offsets_fit,
+                    &mut self.verify_rhs,
                 );
             } else {
-                let frozen_cols = &self.frozen_cols;
-                work_row.for_each_entry(frozen_cols, |column, coefficient| {
-                    if column == pivot_col {
-                        return;
+                values.row_mut(piv).copy_from_slice(rhs_slice);
+                for (&column, &coeff) in source.cols.iter().zip(source.coeffs) {
+                    if column != pivot_col {
+                        let (dst, src) = values.two_live_rows(piv, column as usize);
+                        crate::row_ops::mul_add::<F>(dst, coeff.neg(), src);
                     }
-                    let (dst, src) = values.two_live_rows(pivot_col as usize, column as usize);
-                    crate::row_ops::mul_add::<F>(dst, coefficient.neg(), src);
-                });
+                }
             }
             if !pivot_inv.is_one() {
-                ops::mul_assign::<F>(values.row_mut(pivot_col as usize), pivot_inv);
+                ops::mul_assign::<F>(values.row_mut(piv), pivot_inv);
             }
         }
-        self.gather_scratch = gather;
+    }
 
-        // A column is determined exactly when every vector in the full right
-        // kernel is zero there. Lift the inactive block's kernel through the
-        // same back-substitution as the payload solution; this preserves
-        // cancellations that a per-dependency boolean walk would miss.
-        let free = g - dense_rank;
-        if free == 0 {
-            determined.fill(true);
-        } else {
-            Self::prepare_matrix(&mut self.dense_kernel, g, free);
-            let dense_ple = if reuse_rank {
-                self.rank_ple.as_ref()
-            } else {
-                self.solve_ple.as_ref()
-            }
-            .expect("prepared");
-            dense_ple.right_kernel_into(self.dense_kernel.as_mut().expect("prepared"));
-            Self::prepare_matrix(&mut self.dependencies, n, free);
-            {
-                let dense_kernel = self.dense_kernel.as_ref().expect("prepared");
-                let dependencies = self.dependencies.as_mut().expect("prepared");
-                for (j, &column) in self.inactive.iter().enumerate() {
-                    dependencies
-                        .row_mut(column as usize)
-                        .copy_from_slice(dense_kernel.row(j));
-                }
-                for &(row, pivot_col, pivot_inv) in self.pivots.iter().rev() {
-                    {
-                        let work_row = &self.work_rows[row];
-                        let frozen_cols = &self.frozen_cols;
-                        work_row.for_each_entry(frozen_cols, |column, coefficient| {
-                            if column == pivot_col {
-                                return;
-                            }
-                            let (dst, src) =
-                                dependencies.two_live_rows(pivot_col as usize, column as usize);
-                            crate::row_ops::mul_add::<F>(dst, coefficient.neg(), src);
-                        });
-                    }
-                    if !pivot_inv.is_one() {
-                        ops::mul_assign::<F>(dependencies.row_mut(pivot_col as usize), pivot_inv);
-                    }
-                }
-                #[cfg(debug_assertions)]
-                for source in &self.rows {
-                    for basis in 0..free {
-                        let mut sum = Elem::<F>::ZERO;
-                        for &column in &source.cols {
-                            let coefficient = source.get_input(column);
-                            sum =
-                                sum.add(coefficient.mul(dependencies.get(column as usize, basis)));
-                        }
-                        debug_assert!(sum.is_zero(), "lifted dependency is not in the kernel");
-                    }
-                }
-                for (column, is_determined) in determined.iter_mut().enumerate() {
-                    *is_determined = ops::is_zero::<F>(dependencies.row(column));
-                }
-            }
-        }
-
-        // Pivot and dense-basis equations are satisfied by construction. Only
-        // rows outside that independent set can contradict the assembled
-        // answer. Each such row is checked in the cheapest form that is
-        // algebraically equivalent to its input equation:
-        //
-        // * a released deferred row already carries its fully substituted
-        //   coefficients over the inactive columns, and its payload absorbed
-        //   the pivot factors above — the reduced equation holds exactly when
-        //   the original one does;
-        // * a binary row's coefficients are all units, so evaluation is one
-        //   XOR of the selected value rows;
-        // * anything else evaluates entry by entry over the input support.
-        for (row, source) in self.rows.iter().enumerate() {
-            if self.needed[row] {
+    fn verify_equations(
+        &mut self,
+        values: &Matrix<F>,
+        offsets_fit: bool,
+    ) -> Result<(), InconsistentError> {
+        let m = self.input.len();
+        for row in 0..m {
+            if self.in_independent_set[row] {
                 continue;
             }
-            self.verify_rhs.fill(0);
-            if self.deferred[row] {
+            if self.deferred_slot[row] != u32::MAX {
+                self.verify_rhs.fill(0);
                 let work = &self.work_rows[row];
-                let frozen_cols = &self.frozen_cols;
-                work.for_each_entry(frozen_cols, |column, coefficient| {
+                for (&column, &coefficient) in work.cols.iter().zip(&work.coeffs) {
                     crate::row_ops::mul_add::<F>(
                         &mut self.verify_rhs,
                         coefficient,
                         values.row(column as usize),
                     );
-                });
-                let expected = &self.work_rhs[row * self.sym_len..(row + 1) * self.sym_len];
+                }
+                let slot = self.deferred_slot[row] as usize;
+                let expected = &self.deferred_rhs[slot * self.sym_len..(slot + 1) * self.sym_len];
                 if !ops::is_equal::<F>(&self.verify_rhs, expected) {
                     return Err(InconsistentError { row });
                 }
                 continue;
             }
+            let source = self.input.row(row);
             if source.binary {
-                for &column in &source.cols {
-                    ops::add_assign::<F>(&mut self.verify_rhs, values.row(column as usize));
-                }
+                eval_binary_sum(&mut self.verify_rhs, source.cols, values, offsets_fit);
             } else {
-                for &column in &source.cols {
-                    let coefficient = source.get_input(column);
+                self.verify_rhs.fill(0);
+                for (&column, &coefficient) in source.cols.iter().zip(source.coeffs) {
                     crate::row_ops::mul_add::<F>(
                         &mut self.verify_rhs,
                         coefficient,
@@ -1706,70 +2002,13 @@ impl<F: FieldBuffer> Hybrid<F> {
                 return Err(InconsistentError { row });
             }
         }
-
-        // Pre-size the working rows for the next solve against the input
-        // shapes. The frozen words are deliberately *not* pre-sized to the
-        // ordinal space: a row carries a handful of frozen words, so one
-        // word per inactivated column would ask for `g` words in every row,
-        // allocated and never read.
-        for (work, source) in self.work_rows.iter_mut().zip(&self.rows) {
-            work.reserve_like(source);
-        }
-        stats.rank = self.pivots.len() + dense_rank;
-        Ok(stats)
-    }
-
-    /// Substitutes the frozen support of one packed pivot row into its
-    /// already-copied payload row.
-    ///
-    /// `frozen_src` names the dense-block byte offset of every frozen
-    /// ordinal, letting the fold run as one gather kernel. When those offsets
-    /// cannot be represented as `u32`, the same rows are read through
-    /// `values` directly; both paths compute byte-identical results.
-    fn back_substitute_packed_row(
-        values: &mut Matrix<F>,
-        pivot_col: u32,
-        work_row: &Row<F>,
-        frozen_cols: &[u32],
-        frozen_src: Option<&[u32]>,
-        gather: &mut Vec<u32>,
-        dense_region: &[u8],
-    ) {
-        if let Some(offsets) = frozen_src {
-            gather.clear();
-            work_row.for_each_frozen_ordinal(|ordinal| gather.push(offsets[ordinal]));
-            let dst = values.row_mut(pivot_col as usize);
-            ops::add_gather_offsets::<F>(dst, gather.as_slice(), dense_region);
-        } else {
-            work_row.for_each_frozen_ordinal(|ordinal| {
-                let column = frozen_cols[ordinal] as usize;
-                let (dst, src) = values.two_live_rows(pivot_col as usize, column);
-                ops::add_assign::<F>(dst, src);
-            });
-        }
-        for &column in &work_row.cols {
-            if column != pivot_col {
-                // Packed rows exist only in characteristic two, where
-                // subtraction is the addition this kernel performs.
-                let (dst, src) = values.two_live_rows(pivot_col as usize, column as usize);
-                ops::add_assign::<F>(dst, src);
-            }
-        }
+        Ok(())
     }
 
     /// Freezes the just-inactivated columns (`self.inactivated_cols`): each
     /// takes the next frozen ordinal, and every live row containing one
     /// moves those entries out of its active list and into its bit words.
-    /// Inactivation is rare (the schedule inactivates only fill-producing
-    /// columns), so a scan with a support lookup per row keeps the
-    /// incremental-weight invariant without touching unaffected rows. From
-    /// here on, merges carry these columns as whole-word XORs instead of
-    /// per-entry list walks.
     fn weights_on_inactivated(&mut self) {
-        // The column-to-row index names the candidate rows; stale
-        // entries (cancelled coefficients) are filtered by the lookup.
-        // A generation guard deduplicates repeated listings without
-        // sorting; each affected row is then migrated once.
         for &column in &self.inactivated_cols {
             debug_assert_eq!(self.frozen_ord[column as usize], NOT_FROZEN);
             self.frozen_ord[column as usize] = self.frozen_cols.len() as u32;
@@ -1786,8 +2025,6 @@ impl<F: FieldBuffer> Hybrid<F> {
                 if self.row_gen[r] == generation || !self.alive[r] {
                     continue;
                 }
-                // Containment in the *active* list: frozen bits are not
-                // consulted because the entries have not moved yet.
                 if !self.work_rows[r].contains_in_list(column) {
                     continue;
                 }
@@ -1797,12 +2034,8 @@ impl<F: FieldBuffer> Hybrid<F> {
         }
         for &r in &seen {
             let lost = if self.work_rows[r].binary {
-                let columns = &self.inactivated_cols;
-                let ordinals = &self.frozen_ord;
-                self.work_rows[r].freeze_from_list(columns, ordinals)
+                self.work_rows[r].freeze_from_list(&self.frozen_ord)
             } else {
-                // Widened rows keep entries in place (bits cannot carry a
-                // coefficient); only the active weight drops.
                 self.inactivated_cols
                     .iter()
                     .filter(|&&column| self.work_rows[r].contains_in_list(column))
@@ -1848,13 +2081,10 @@ impl<F: FieldBuffer> Hybrid<F> {
         self.active_weight[r] = new_weight;
         if new_weight > 0 {
             if new_weight == 2 {
-                self.edge_dirty[r] = true;
+                self.schedule.push_edge_row(r as u32);
             }
             if new_weight >= self.weight_bucket.len() {
-                // A merge widened the row past every input weight; the
-                // queue span follows it.
-                self.weight_bucket
-                    .resize_with(new_weight + 1, alloc::vec::Vec::new);
+                self.weight_bucket.resize_with(new_weight + 1, Vec::new);
             }
             let bucket = &mut self.weight_bucket[new_weight];
             self.bucket_pos[r] = bucket.len() as u32;
@@ -1862,200 +2092,205 @@ impl<F: FieldBuffer> Hybrid<F> {
         }
     }
 
-    /// Releases every deferred row into the dense phase.
-    ///
-    /// Each deferred row's pivoted-column entries are substituted out in
-    /// pivot-time order: popping the earliest pivot whose column still
-    /// carries a (possibly evolved) coefficient and merging that frozen
-    /// pivot row's entries into a column-indexed accumulator. A pivot row
-    /// frozen at time `t` has zeros on all pivots with time `< t`, so the
-    /// time-ordered replay reproduces exactly the coefficients eager
-    /// elimination would have produced — one sparse pass instead of one
-    /// full-length merge per pivot the row touches. Inactive-column
-    /// coefficients become the released row's dense-phase support; the
-    /// `(dst, src, factor)` right-hand-side contributions are collected
-    /// for application after the deferred payload replay.
+    /// Releases every deferred row into the dense phase by substituting
+    /// original pivot rows in reverse pivot order, adapting between 1-lane,
+    /// 16-lane, and 64-lane masking per chunk.
     fn release_deferred(&mut self) {
         self.release_order.clear();
-        self.release_order.extend(
-            self.deferred
-                .iter()
-                .enumerate()
-                .filter(|&(_, &d)| d)
-                .map(|(r, _)| r),
-        );
+        self.deferred_chunk_count = 0;
+        for (r, &is_deferred) in self.deferred.iter().enumerate() {
+            if is_deferred {
+                self.deferred_slot[r] = self.release_order.len() as u32;
+                self.release_order.push(r);
+            }
+        }
         if self.release_order.is_empty() {
             return;
         }
-        self.release_acc.clear();
-        self.release_acc
-            .resize(self.inactive.len(), [Elem::<F>::ZERO; RELEASE_LANES]);
-        // Lanes are processed in groups of the accumulator width; a wider
-        // dense band simply takes more groups.
-        for start in (0..self.release_order.len()).step_by(RELEASE_LANES) {
-            let end = (start + RELEASE_LANES).min(self.release_order.len());
-            self.release_chunk_start = start;
-            self.release_chunk_end = end;
-            self.release_deferred_chunk();
+        let release_order = core::mem::take(&mut self.release_order);
+        let mut r1 = core::mem::take(&mut self.release_1);
+        let mut r16 = core::mem::take(&mut self.release_16);
+        let mut r64 = core::mem::take(&mut self.release_64);
+        for chunk in release_order.chunks(64) {
+            if chunk.len() == 1 {
+                self.release_deferred_chunk(&mut r1, chunk);
+            } else if chunk.len() <= 16 {
+                self.release_deferred_chunk(&mut r16, chunk);
+            } else {
+                self.release_deferred_chunk(&mut r64, chunk);
+            }
         }
+        self.release_1 = r1;
+        self.release_16 = r16;
+        self.release_64 = r64;
+        self.release_order = release_order;
     }
 
-    /// The batched substitution for one group of deferred rows.
-    ///
-    /// Substitutions write only to inactive columns — pivot rows carry
-    /// nothing on pivoted columns, so a pivot column's seeded coefficient
-    /// is untouched until its own pivot fires and its factor can be read
-    /// straight from the seed. That makes the substitution sums order-free
-    /// per column: contributions land in a `g`-wide accumulator indexed by
-    /// inactive ordinal instead of an `n`-wide lane store, and each
-    /// triggered pivot walks its support once for the whole group with the
-    /// live lanes hoisted out of the inner loop.
-    fn release_deferred_chunk(&mut self) {
-        let mut lanes = [0usize; RELEASE_LANES];
-        let lane_count = self.seed_release_lanes(&mut lanes);
-        self.substitute_release_lanes(&lanes, lane_count);
-        self.emit_released_rows(&lanes, lane_count);
-    }
-
-    /// Seeds one lane per deferred row in the group with that row's
-    /// coefficients, and records which columns each lane occupies.
-    /// Returns the number of lanes seeded.
-    fn seed_release_lanes(&mut self, lanes: &mut [usize; RELEASE_LANES]) -> usize {
-        // Only the inactive columns are read unconditionally (by the emit
-        // pass); every other read is gated on `release_mask`, which is set
-        // exactly where a lane was seeded. Zeroing the `g` inactive slots
-        // instead of all `n` keeps this off the memset budget.
-        for &column in &self.inactive {
-            self.release_lane[column as usize] = [Elem::<F>::ZERO; RELEASE_LANES];
+    fn release_deferred_chunk<const LANES: usize, M: LaneMask>(
+        &mut self,
+        scratch: &mut ReleaseScratch<F, LANES, M>,
+        chunk: &[usize],
+    ) {
+        let n = self.cols;
+        let lane_count = chunk.len();
+        if scratch.lanes.len() < n {
+            scratch.lanes.resize(n, [Elem::<F>::ZERO; LANES]);
         }
-        self.release_mask.fill(0);
-        let mut lane_count = 0usize;
-        for index in self.release_chunk_start..self.release_chunk_end {
-            let r = self.release_order[index];
+        if scratch.mask.len() < n {
+            scratch.mask.resize(n, M::ZERO);
+        }
+        scratch.mask[..n].fill(M::ZERO);
+
+        for (lane, &r) in chunk.iter().enumerate() {
             self.alive[r] = true;
-            lanes[lane_count] = r;
-            let lane = lane_count;
-            lane_count += 1;
-            for index in 0..self.work_rows[r].cols.len() {
-                let column = self.work_rows[r].cols[index];
-                let coefficient = self.work_rows[r].coeffs[index];
-                self.release_lane[column as usize][lane] = coefficient;
-                self.release_mask[column as usize] |= 1u64 << lane;
-            }
-        }
-        lane_count
-    }
-
-    /// Substitutes every pivot the group's lanes still touch, in pivot
-    /// order, into the inactive-space accumulator.
-    fn substitute_release_lanes(&mut self, lanes: &[usize; RELEASE_LANES], deferred_count: usize) {
-        let mut live_lanes = [0usize; RELEASE_LANES];
-        for &(pivot_row, pivot_col, pivot_inv) in &self.pivots {
-            let mask = self.release_mask[pivot_col as usize];
-            if mask == 0 {
-                continue;
-            }
-            // Factors are staged over the full lane width with zeros on the
-            // dead lanes: a zero factor contributes nothing, so a packed
-            // pivot's substitution becomes one whole-vector addition per
-            // support entry instead of one scalar multiply per live lane.
-            self.release_factors = [Elem::<F>::ZERO; RELEASE_LANES];
-            let mut live_count = 0usize;
-            let mut lane = 0;
-            while lane < deferred_count {
-                if mask & (1u64 << lane) != 0 {
-                    // The substitution subtracts `factor · pivot_row`; the
-                    // accumulators and the replayed payload operation both
-                    // add, so the factor carries the sign.
-                    let factor = self.release_lane[pivot_col as usize][lane]
-                        .mul(pivot_inv)
-                        .neg();
-                    if !factor.is_zero() {
-                        self.deferred_rhs_ops
-                            .push((lanes[lane] as u32, pivot_row as u32, factor));
-                        self.release_factors[lane] = factor;
-                        live_lanes[live_count] = lane;
-                        live_count += 1;
+            let source = self.input.row(r);
+            let bit = M::bit(lane);
+            if source.binary {
+                for &column in source.cols {
+                    let c = column as usize;
+                    if scratch.mask[c].is_zero() {
+                        scratch.lanes[c] = [Elem::<F>::ZERO; LANES];
                     }
+                    scratch.lanes[c][lane] = Elem::<F>::ONE;
+                    scratch.mask[c] = scratch.mask[c].bit_or(bit);
                 }
-                lane += 1;
-            }
-            if live_count == 0 {
-                self.release_mask[pivot_col as usize] = 0;
-                continue;
-            }
-            {
-                let pivot = &self.work_rows[pivot_row];
-                let ordinals = &self.inactive_ord;
-                let factors = &self.release_factors;
-                let acc = &mut self.release_acc;
-                if pivot.binary {
-                    // Every coefficient is one, so `factor · value` is the
-                    // factor itself and the lane loop collapses to a
-                    // fixed-width vector add the compiler keeps in registers.
-                    let slots = &self.frozen_slot;
-                    for &column in &pivot.cols {
-                        if column == pivot_col {
-                            continue; // already substituted out above
-                        }
-                        let slot = ordinals[column as usize];
-                        debug_assert_ne!(
-                            slot, RELEASE_NOT_INACTIVE,
-                            "pivot rows carry nothing outside their pivot column and the inactive set"
-                        );
-                        if slot != RELEASE_NOT_INACTIVE {
-                            add_lanes::<F>(&mut acc[slot as usize], factors);
-                        }
+            } else {
+                for (&column, &coeff) in source.cols.iter().zip(source.coeffs) {
+                    let c = column as usize;
+                    if scratch.mask[c].is_zero() {
+                        scratch.lanes[c] = [Elem::<F>::ZERO; LANES];
                     }
-                    pivot.for_each_frozen_ordinal(|ordinal| {
-                        let slot = slots[ordinal] as usize;
-                        add_lanes::<F>(&mut acc[slot], factors);
-                    });
-                } else {
-                    let frozen_cols = &self.frozen_cols;
-                    pivot.for_each_entry(frozen_cols, |column, value| {
-                        let column = column as usize;
-                        if column == pivot_col as usize {
-                            return; // already substituted out above
-                        }
-                        let slot = ordinals[column];
-                        debug_assert_ne!(
-                            slot, RELEASE_NOT_INACTIVE,
-                            "pivot rows carry nothing outside their pivot column and the inactive set"
-                        );
-                        if slot == RELEASE_NOT_INACTIVE {
-                            return;
-                        }
-                        let slot = slot as usize;
-                        for &lane in &live_lanes[..live_count] {
-                            let updated = acc[slot][lane].add(factors[lane].mul(value));
-                            acc[slot][lane] = updated;
-                        }
-                    });
+                    scratch.lanes[c][lane] = coeff;
+                    scratch.mask[c] = scratch.mask[c].bit_or(bit);
                 }
             }
-            // The pivot column is fully substituted out for these lanes.
-            self.release_mask[pivot_col as usize] = 0;
         }
-    }
 
-    /// Emits each released row over the (sorted) inactive columns: the
-    /// seeded coefficient plus everything substituted onto it.
-    fn emit_released_rows(&mut self, lanes: &[usize; RELEASE_LANES], lane_count: usize) {
-        for (lane, &lane_row) in lanes.iter().enumerate().take(lane_count) {
+        let chunk_idx = self.deferred_chunk_count;
+        if chunk_idx == self.deferred_rhs_chunks.len() {
+            self.deferred_rhs_chunks.push(DeferredRhsChunk {
+                lanes: Vec::new(),
+                sources: Vec::new(),
+                coeffs: Vec::new(),
+                nonzero_ops: 0,
+            });
+        }
+        let mut stored = core::mem::replace(
+            &mut self.deferred_rhs_chunks[chunk_idx],
+            DeferredRhsChunk {
+                lanes: Vec::new(),
+                sources: Vec::new(),
+                coeffs: Vec::new(),
+                nonzero_ops: 0,
+            },
+        );
+        stored.lanes.clear();
+        stored.lanes.extend(chunk.iter().map(|&r| r as u32));
+        stored.sources.clear();
+        stored.coeffs.clear();
+        stored.nonzero_ops = 0;
+        self.substitute_release_chunk(
+            scratch,
+            lane_count,
+            &mut stored.sources,
+            &mut stored.coeffs,
+            &mut stored.nonzero_ops,
+        );
+        self.deferred_rhs_chunks[chunk_idx] = stored;
+        self.deferred_chunk_count += 1;
+
+        for (lane, &lane_row) in chunk.iter().enumerate() {
             let work = &mut self.work_rows[lane_row];
             work.cols.clear();
             work.coeffs.clear();
             work.frozen.clear();
-            for (ordinal, &column) in self.inactive.iter().enumerate() {
-                let value =
-                    self.release_lane[column as usize][lane].add(self.release_acc[ordinal][lane]);
-                if !value.is_zero() {
-                    work.cols.push(column);
-                    work.coeffs.push(value);
+            work.binary = false;
+            let bit = M::bit(lane);
+            for &column in &self.inactive {
+                let m = scratch.mask[column as usize];
+                if !m.bit_and(bit).is_zero() {
+                    let value = scratch.lanes[column as usize][lane];
+                    if !value.is_zero() {
+                        work.cols.push(column);
+                        work.coeffs.push(value);
+                    }
                 }
             }
-            work.binary = false;
+        }
+    }
+
+    fn substitute_release_chunk<const LANES: usize, M: LaneMask>(
+        &self,
+        scratch: &mut ReleaseScratch<F, LANES, M>,
+        lane_count: usize,
+        sources: &mut Vec<u32>,
+        coeffs: &mut Vec<Elem<F>>,
+        nonzero_ops: &mut usize,
+    ) {
+        let mut live_lanes = [0usize; LANES];
+        for &(pivot_row, pivot_col, pivot_inv) in self.pivots.iter().rev() {
+            let piv_col = pivot_col as usize;
+            let piv_mask = scratch.mask[piv_col];
+            if piv_mask.is_zero() {
+                continue;
+            }
+            let mut factors = [Elem::<F>::ZERO; LANES];
+            let mut live_count = 0usize;
+            let mut live_mask = M::ZERO;
+            let mut m = piv_mask;
+            while !m.is_zero() {
+                let lane = m.trailing_zeros() as usize;
+                m = m.clear_lowest();
+                let val = scratch.lanes[piv_col][lane];
+                if !val.is_zero() {
+                    let factor = val.mul(pivot_inv).neg();
+                    factors[lane] = factor;
+                    live_lanes[live_count] = lane;
+                    live_count += 1;
+                    live_mask = live_mask.bit_or(M::bit(lane));
+                }
+            }
+            scratch.mask[piv_col] = M::ZERO;
+            if live_count == 0 {
+                continue;
+            }
+            sources.push(pivot_row as u32);
+            coeffs.extend_from_slice(&factors[..lane_count]);
+            *nonzero_ops += live_count;
+
+            let src_row = self.input.row(pivot_row);
+            if src_row.binary {
+                for &column in src_row.cols {
+                    if column == pivot_col {
+                        continue;
+                    }
+                    let c = column as usize;
+                    if scratch.mask[c].is_zero() {
+                        scratch.lanes[c] = factors;
+                    } else {
+                        let acc = &mut scratch.lanes[c];
+                        for (slot, &f) in acc.iter_mut().zip(factors.iter()) {
+                            *slot = slot.add(f);
+                        }
+                    }
+                    scratch.mask[c] = scratch.mask[c].bit_or(live_mask);
+                }
+            } else {
+                for (&column, &value) in src_row.cols.iter().zip(src_row.coeffs) {
+                    if column == pivot_col {
+                        continue;
+                    }
+                    let c = column as usize;
+                    if scratch.mask[c].is_zero() {
+                        scratch.lanes[c] = [Elem::<F>::ZERO; LANES];
+                    }
+                    let acc = &mut scratch.lanes[c];
+                    for &lane in &live_lanes[..live_count] {
+                        acc[lane] = acc[lane].add(factors[lane].mul(value));
+                    }
+                    scratch.mask[c] = scratch.mask[c].bit_or(live_mask);
+                }
+            }
         }
     }
 }
@@ -2064,7 +2299,7 @@ impl<F: FieldBuffer> core::fmt::Debug for Hybrid<F> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Hybrid")
             .field("cols", &self.cols)
-            .field("rows", &self.rows.len())
+            .field("rows", &self.input.len())
             .field("sym_len", &self.sym_len)
             .finish_non_exhaustive()
     }
@@ -2072,53 +2307,92 @@ impl<F: FieldBuffer> core::fmt::Debug for Hybrid<F> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
-    use alloc::vec::Vec;
-
-    use super::{Hybrid, Row};
-    use crate::dense::Matrix;
     use fgf::FiniteField;
     use fgf::binary::{AES, Polynomial};
+
+    use crate::dense::Matrix;
+    use crate::hybrid::plan::back_substitute_binary_row;
 
     type Gf8 = FiniteField<2, 8, Polynomial<AES>>;
 
     #[test]
-    fn packed_back_substitution_matches_the_offset_fallback() {
-        let payload = [0x5Au8];
-        let inactive = [[0x11u8], [0x22]];
+    fn forward_sparse_back_substitution_matches_the_offset_fallback() {
         let mut from_offsets = Matrix::<Gf8>::zeros(4, 1).unwrap();
-        from_offsets.row_mut(0).copy_from_slice(&payload);
-        for (row, value) in inactive.iter().enumerate() {
-            from_offsets.row_mut(row + 2).copy_from_slice(value);
-        }
+        from_offsets.row_mut(2).copy_from_slice(&[0x11]);
+        from_offsets.row_mut(3).copy_from_slice(&[0x22]);
         let mut from_values = from_offsets.clone();
 
-        let dense = Matrix::<Gf8>::from_rows(2, 1, &[inactive[0][0], inactive[1][0]]).unwrap();
-        let offsets = [dense.row_offset(0) as u32, dense.row_offset(1) as u32];
-        let work_row = Row::<Gf8>::binary(vec![0]);
-        let mut work_row = work_row;
-        work_row.frozen.push(0b11);
+        let mut verify_offs = [0u8; 1];
+        let mut verify_vals = [0u8; 1];
 
-        let mut gather = Vec::new();
-        Hybrid::<Gf8>::back_substitute_packed_row(
+        // Original row support: [0, 2, 3], pivot column = 0, payload = 0x5A.
+        // Forward substitution computes x[0] = 0x5A ^ x[2] ^ x[3] = 0x69.
+        back_substitute_binary_row(
             &mut from_offsets,
             0,
-            &work_row,
-            &[2, 3],
-            Some(&offsets),
-            &mut gather,
-            dense.region(),
+            Some(&[0x5A]),
+            &[0, 2, 3],
+            2,
+            true,
+            &mut verify_offs,
         );
-        Hybrid::<Gf8>::back_substitute_packed_row(
+        back_substitute_binary_row(
             &mut from_values,
             0,
-            &work_row,
-            &[2, 3],
-            None,
-            &mut gather,
-            dense.region(),
+            Some(&[0x5A]),
+            &[0, 2, 3],
+            2,
+            false,
+            &mut verify_vals,
         );
         assert_eq!(from_offsets.row(0), from_values.row(0));
         assert_eq!(from_values.row(0), &[0x69]);
+
+        // Second pivot column = 1 with original row [0, 1, 2, 3], payload = 0x0F.
+        // x[1] = 0x0F ^ x[0] ^ x[2] ^ x[3] = 0x0F ^ 0x69 ^ 0x11 ^ 0x22 = 0x55.
+        back_substitute_binary_row(
+            &mut from_offsets,
+            1,
+            Some(&[0x0F]),
+            &[0, 1, 2, 3],
+            3,
+            true,
+            &mut verify_offs,
+        );
+        back_substitute_binary_row(
+            &mut from_values,
+            1,
+            Some(&[0x0F]),
+            &[0, 1, 2, 3],
+            3,
+            false,
+            &mut verify_vals,
+        );
+        assert_eq!(from_offsets.row(1), from_values.row(1));
+        assert_eq!(from_values.row(1), &[0x55]);
+
+        // Empty-offset list fallback (no off-diagonals).
+        let mut single_offs = [0u8; 1];
+        let mut single_vals = [0u8; 1];
+        back_substitute_binary_row(
+            &mut from_offsets,
+            0,
+            Some(&[0xA1]),
+            &[0],
+            0,
+            true,
+            &mut single_offs,
+        );
+        back_substitute_binary_row(
+            &mut from_values,
+            0,
+            Some(&[0xA1]),
+            &[0],
+            0,
+            false,
+            &mut single_vals,
+        );
+        assert_eq!(from_offsets.row(0), &[0xA1]);
+        assert_eq!(from_values.row(0), &[0xA1]);
     }
 }

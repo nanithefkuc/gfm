@@ -6,7 +6,7 @@ use fgf::FiniteField;
 use fgf::binary::{AES, Polynomial};
 use gfm::bits::{BitMatrix, Ple as BitPle, PleScratch as BitPleScratch, SolveScratch as BitSolve};
 use gfm::dense::{Matrix, Ple, SmallMatrix, SolveScratch};
-use gfm::hybrid::Hybrid;
+use gfm::hybrid::{Hybrid, HybridPlanScratch};
 use gfm::incremental::{Echelon, EchelonMode};
 use gfm::{CapacityError, InconsistentError, SingularError};
 
@@ -104,4 +104,7 @@ fn streaming_and_hybrid_debug_summaries_carry_shapes() {
     mentions(&format!("{hybrid:?}"), &[4]);
     let solution = hybrid.solve().unwrap();
     mentions(&format!("{solution:?}"), &[4]);
+    let plan = hybrid.compile_plan();
+    mentions(&format!("{plan:?}"), &[4]);
+    assert!(!format!("{:?}", HybridPlanScratch::<Gf8>::new()).is_empty());
 }

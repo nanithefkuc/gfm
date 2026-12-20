@@ -16,7 +16,7 @@ use gfm::bits::{
     BitMatrix, Ple as BitPle, PleScratch as BitPleScratch, SolveScratch as BitSolveScratch,
 };
 use gfm::dense::{Matrix, Perm, Ple, SolveScratch};
-use gfm::hybrid::Hybrid;
+use gfm::hybrid::{Hybrid, HybridPlanScratch};
 use gfm::incremental::{Echelon, EchelonMode};
 
 /// A global allocator that counts calls to `alloc` on the current thread.
@@ -265,6 +265,108 @@ fn steady_state_ops_do_not_allocate() {
         alloc_count() - start,
         0,
         "hybrid solve allocated in steady state",
+    );
+}
+
+#[test]
+fn wave2_gather_resolve_and_plan_do_not_allocate() {
+    // Warm `fgf`'s one-time backend dispatch cache before measuring.
+    let _ = fgf::backend_for::<Gf8B>();
+
+    let cols = 48usize;
+    let sym = 32usize;
+    let mat = Matrix::<Gf8B>::from_rows(cols, sym, &noise(cols * sym, 0xA011)).unwrap();
+    let gather_list: Vec<u32> = (0..40).map(|i| (i % cols) as u32).collect();
+    let mut dst = vec![0u8; sym];
+
+    let mut hybrid =
+        Hybrid::<Gf8B>::with_initial_inactive(cols, sym, &[40, 41, 42, 43, 44, 45, 46, 47]);
+    hybrid.reserve(cols + 16);
+    let zero = vec![0u8; sym];
+    for c in 0..40 {
+        hybrid.push_binary_row(&[c as u32], &zero);
+    }
+    for c in 0..8 {
+        let sup: Vec<u32> = (0..cols as u32).collect();
+        let coeffs: Vec<Elem<Gf8B>> = (0..cols)
+            .map(|k| {
+                let v = if k >= 40 && k - 40 == c {
+                    2
+                } else if k >= 40 {
+                    1
+                } else {
+                    (c + k) % 255 + 1
+                };
+                Elem::<Gf8B>::from_raw(v as u8)
+            })
+            .collect();
+        hybrid.push_deferred_field_row(&sup, &coeffs, &zero);
+    }
+    // Redundant binary rows so steady-state verification also executes.
+    hybrid.push_binary_row(&[0, 1], &zero);
+    hybrid.push_binary_row(&[2, 3], &zero);
+    let mut hybrid_values = Matrix::<Gf8B>::zeros(cols, sym).unwrap();
+    let mut hybrid_determined = vec![false; cols];
+    hybrid
+        .solve_into(&mut hybrid_values, &mut hybrid_determined)
+        .unwrap();
+    let sol = hybrid.solve().unwrap();
+
+    let plan = hybrid.compile_plan();
+    let mut scratch = HybridPlanScratch::<Gf8B>::new();
+    let eqs = plan.equations();
+    let flat_rhs = vec![0u8; eqs * sym];
+    let mut plan_values = Matrix::<Gf8B>::zeros(cols, sym).unwrap();
+    // Warm scratch.
+    let _ = plan
+        .solve_into(&flat_rhs, sym, &mut plan_values, &mut scratch)
+        .unwrap();
+    let _ = plan
+        .solve_rows_into(
+            |r| Some(&flat_rhs[r * sym..(r + 1) * sym]),
+            sym,
+            &mut plan_values,
+            &mut scratch,
+        )
+        .unwrap();
+
+    let start = alloc_count();
+
+    mat.gather_rows_into(&gather_list[..16], &mut dst);
+    mat.gather_rows_add(&gather_list, &mut dst);
+    sol.gather_rows_into(&gather_list[..16], &mut dst);
+    sol.gather_rows_add(&gather_list, &mut dst);
+
+    hybrid.replace_rhs(0, &zero);
+    black_box(
+        hybrid
+            .resolve_into(&mut hybrid_values, &mut hybrid_determined)
+            .unwrap(),
+    );
+    black_box(
+        plan.solve_into(&flat_rhs, sym, &mut plan_values, &mut scratch)
+            .unwrap(),
+    );
+    black_box(
+        plan.solve_rows_into(
+            |r| {
+                if r == 0 {
+                    None
+                } else {
+                    Some(&flat_rhs[r * sym..(r + 1) * sym])
+                }
+            },
+            sym,
+            &mut plan_values,
+            &mut scratch,
+        )
+        .unwrap(),
+    );
+
+    assert_eq!(
+        alloc_count() - start,
+        0,
+        "steady-state gather, resolve_into, or HybridPlan solve allocated",
     );
 }
 
