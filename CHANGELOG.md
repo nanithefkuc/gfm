@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-25
+
 ### Added
 
 - `gfm::dense::Ple::right_kernel_for_column_into` for zero-allocation
