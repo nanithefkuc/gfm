@@ -217,6 +217,34 @@ impl BitMatrix {
         u32::from(window) & ((1u32 << count) - 1)
     }
 
+    /// Reads the first 64 column bits of logical row `r` as a little-endian
+    /// `u64`, with bytes beyond [`row_bytes`](Self::row_bytes) zero-padded.
+    ///
+    /// Valid whenever `cols() >= 1` because `pitch() >= ALIGN >= 8` and
+    /// padding bytes stay zero.
+    #[inline]
+    pub(crate) fn row_u64(&self, r: usize) -> u64 {
+        debug_assert!(r < self.rows && self.cols >= 1);
+        let start = self.map[r] * self.pitch;
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&self.region()[start..start + 8]);
+        u64::from_le_bytes(bytes)
+    }
+
+    /// XORs `word` into the first 64 column bits of logical row `r`.
+    ///
+    /// Valid whenever `cols() >= 1`. Callers must keep padding bits beyond
+    /// `cols()` clear in `word`.
+    #[inline]
+    pub(crate) fn xor_row_u64(&mut self, r: usize, word: u64) {
+        debug_assert!(r < self.rows && self.cols >= 1);
+        let start = self.map[r] * self.pitch;
+        let dst = &mut self.region_mut()[start..start + 8];
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(dst);
+        dst.copy_from_slice(&(u64::from_le_bytes(bytes) ^ word).to_le_bytes());
+    }
+
     /// Sets the bit at `(row, col)`.
     ///
     /// # Panics
@@ -435,12 +463,25 @@ impl BitMatrix {
         }
     }
 
-    /// Undoes a column permutation recorded as a swap list: applies the
-    /// swaps in reverse order. The inverse of applying `q` to the columns.
-    pub(crate) fn apply_col_perm_inv(&mut self, q: &Perm) {
+    /// Undoes a column permutation recorded as a swap list on logical rows
+    /// `0..row_count`: applies the swaps in reverse order.
+    pub(crate) fn apply_col_perm_inv_rows(&mut self, q: &Perm, row_count: usize) {
+        debug_assert!(row_count <= self.rows);
+        let pitch = self.pitch;
+        let region = &mut self.buf[self.off..self.off + self.rows * pitch];
         for (i, &j) in q.swaps().iter().enumerate().rev() {
             if i != j {
-                self.swap_cols(i, j);
+                let (b0, i0) = (i / 8, i % 8);
+                let (b1, i1) = (j / 8, j % 8);
+                for &phys in &self.map[..row_count] {
+                    let base = phys * pitch;
+                    let bit0 = (region[base + b0] >> i0) & 1;
+                    let bit1 = (region[base + b1] >> i1) & 1;
+                    if bit0 != bit1 {
+                        region[base + b0] ^= 1 << i0;
+                        region[base + b1] ^= 1 << i1;
+                    }
+                }
             }
         }
     }

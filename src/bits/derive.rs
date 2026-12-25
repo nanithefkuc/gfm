@@ -9,8 +9,11 @@ use alloc::vec::Vec;
 use fgf::ops::bits;
 
 use crate::bits::BitMatrix;
-use crate::bits::ple::Ple;
+use crate::bits::ple::{self, Ple};
 use crate::{InconsistentError, SingularError};
+
+/// Stack byte budget for the wide-RHS striped Gray-code combination table.
+const TRSM_TABLE_BYTES: usize = 16 * 1024;
 
 /// Reusable workspace for [`Ple::solve_into`].
 ///
@@ -73,23 +76,231 @@ impl SolveScratch {
     }
 }
 
-/// Visits every set bit index of `lu_row` in `start..end`, ascending, using
-/// byte-masked `trailing_zeros` scans.
-#[inline]
-fn for_each_set_bit(lu_row: &[u8], start: usize, end: usize, mut f: impl FnMut(usize)) {
-    let mut c = start;
-    while c < end {
-        let byte_idx = c / 8;
-        let shift = c % 8;
-        let valid = (end - c).min(8 - shift);
-        let mask = ((1u16 << valid) - 1) as u8;
-        let mut bits_byte = (lu_row[byte_idx] >> shift) & mask;
-        while bits_byte != 0 {
-            let col = c + bits_byte.trailing_zeros() as usize;
-            f(col);
-            bits_byte &= bits_byte - 1;
+/// Solves `L · X = B` in place on `b` (`rows × nrhs`), fusing pivot rows
+/// `0..rank` and dependent tail rows `rank..rows` in one slab-blocked pass.
+fn trsm_lower_unit(b: &mut BitMatrix, lu: &BitMatrix, rank: usize, rows: usize) {
+    if rank == 0 {
+        return;
+    }
+    let cols = b.cols();
+    debug_assert!(cols >= 1);
+    if cols <= 64 {
+        let mut table = [0u64; 256];
+        let mut base = 0usize;
+        while base < rank {
+            let w = ple::adaptive_slab_width(rows - base).min(rank - base);
+            let slab_end = base + w;
+            for row in (base + 1)..slab_end {
+                let mut key = lu.row_selector(row, base, row - base);
+                let mut acc = 0u64;
+                while key != 0 {
+                    let src = base + key.trailing_zeros() as usize;
+                    acc ^= b.row_u64(src);
+                    key &= key - 1;
+                }
+                if acc != 0 {
+                    b.xor_row_u64(row, acc);
+                }
+            }
+            apply_slab_u64(b, lu, base, w, slab_end, rows, &mut table);
+            base = slab_end;
         }
-        c += valid;
+    } else {
+        let byte_end = b.row_bytes();
+        let mut table = [0u8; TRSM_TABLE_BYTES];
+        let mut base = 0usize;
+        while base < rank {
+            let w = ple::adaptive_slab_width(rows - base).min(rank - base);
+            let slab_end = base + w;
+            for row in (base + 1)..slab_end {
+                let mut key = lu.row_selector(row, base, row - base);
+                while key != 0 {
+                    let src = base + key.trailing_zeros() as usize;
+                    let (dst, src_row) = b.two_live_rows(row, src);
+                    bits::xor_assign(&mut dst[..byte_end], &src_row[..byte_end]);
+                    key &= key - 1;
+                }
+            }
+            apply_slab_striped(b, lu, base, w, slab_end, rows, 0, byte_end, &mut table);
+            base = slab_end;
+        }
+    }
+}
+
+/// Solves `U · X = B` in place on `b` (`rows × nrhs`) over pivot rows `0..rank`.
+fn trsm_upper_unit(b: &mut BitMatrix, lu: &BitMatrix, rank: usize) {
+    if rank == 0 {
+        return;
+    }
+    let cols = b.cols();
+    debug_assert!(cols >= 1);
+    if cols <= 64 {
+        let mut table = [0u64; 256];
+        let mut hi = rank;
+        while hi > 0 {
+            let w = ple::adaptive_slab_width(hi).min(hi);
+            let lo = hi - w;
+            for piv in (lo..hi - 1).rev() {
+                let mut key = lu.row_selector(piv, piv + 1, hi - 1 - piv);
+                let mut acc = 0u64;
+                while key != 0 {
+                    let term = piv + 1 + key.trailing_zeros() as usize;
+                    acc ^= b.row_u64(term);
+                    key &= key - 1;
+                }
+                if acc != 0 {
+                    b.xor_row_u64(piv, acc);
+                }
+            }
+            apply_slab_u64(b, lu, lo, w, 0, lo, &mut table);
+            hi = lo;
+        }
+    } else {
+        trsm_upper_unit_suffix(b, lu, rank, 0, b.row_bytes());
+    }
+}
+
+/// Byte-striped suffix variant of [`trsm_upper_unit`] operating only on bytes
+/// `byte_start..byte_end`. Used by [`Ple::rref_into`] so bits below `rank` stay
+/// zero without masking.
+fn trsm_upper_unit_suffix(
+    b: &mut BitMatrix,
+    lu: &BitMatrix,
+    rank: usize,
+    byte_start: usize,
+    byte_end: usize,
+) {
+    if rank == 0 || byte_start >= byte_end {
+        return;
+    }
+    let mut table = [0u8; TRSM_TABLE_BYTES];
+    let mut hi = rank;
+    while hi > 0 {
+        let w = ple::adaptive_slab_width(hi).min(hi);
+        let lo = hi - w;
+        for piv in (lo..hi - 1).rev() {
+            let mut key = lu.row_selector(piv, piv + 1, hi - 1 - piv);
+            while key != 0 {
+                let term = piv + 1 + key.trailing_zeros() as usize;
+                let (dst, src) = b.two_live_rows(piv, term);
+                bits::xor_assign(&mut dst[byte_start..byte_end], &src[byte_start..byte_end]);
+                key &= key - 1;
+            }
+        }
+        apply_slab_striped(b, lu, lo, w, 0, lo, byte_start, byte_end, &mut table);
+        hi = lo;
+    }
+}
+
+/// Applies one slab's `w`-bit selector update across `row_start..row_end` on
+/// narrow (`1 <= cols <= 64`) matrices using a 2 KiB stack table.
+fn apply_slab_u64(
+    b: &mut BitMatrix,
+    lu: &BitMatrix,
+    slab_start: usize,
+    w: usize,
+    row_start: usize,
+    row_end: usize,
+    table: &mut [u64; 256],
+) {
+    let update_len = row_end - row_start;
+    if update_len == 0 {
+        return;
+    }
+    if !ple::should_use_m4ri_table(w, update_len) {
+        for row in row_start..row_end {
+            let mut key = lu.row_selector(row, slab_start, w);
+            let mut acc = 0u64;
+            while key != 0 {
+                let src = slab_start + key.trailing_zeros() as usize;
+                acc ^= b.row_u64(src);
+                key &= key - 1;
+            }
+            if acc != 0 {
+                b.xor_row_u64(row, acc);
+            }
+        }
+        return;
+    }
+    let entries = 1usize << w;
+    // Entry 0 stays zero across slabs; Gray codes visit `1..entries`.
+    let mut prev_gray = 0usize;
+    for ordinal in 1..entries {
+        let gray = ordinal ^ (ordinal >> 1);
+        let changed = (gray ^ prev_gray).trailing_zeros() as usize;
+        table[gray] = table[prev_gray] ^ b.row_u64(slab_start + changed);
+        prev_gray = gray;
+    }
+    for row in row_start..row_end {
+        let key = lu.row_selector(row, slab_start, w) as usize;
+        if key != 0 {
+            b.xor_row_u64(row, table[key]);
+        }
+    }
+}
+
+/// Applies one slab's `w`-bit selector update across `row_start..row_end` on
+/// bytes `byte_start..byte_end` using a 16 KiB stack striped table.
+#[allow(clippy::too_many_arguments)]
+fn apply_slab_striped(
+    b: &mut BitMatrix,
+    lu: &BitMatrix,
+    slab_start: usize,
+    w: usize,
+    row_start: usize,
+    row_end: usize,
+    byte_start: usize,
+    byte_end: usize,
+    table: &mut [u8; TRSM_TABLE_BYTES],
+) {
+    let update_len = row_end - row_start;
+    if update_len == 0 {
+        return;
+    }
+    if !ple::should_use_m4ri_table(w, update_len) {
+        for row in row_start..row_end {
+            let mut key = lu.row_selector(row, slab_start, w);
+            while key != 0 {
+                let src = slab_start + key.trailing_zeros() as usize;
+                let (dst, src_row) = b.two_live_rows(row, src);
+                bits::xor_assign(
+                    &mut dst[byte_start..byte_end],
+                    &src_row[byte_start..byte_end],
+                );
+                key &= key - 1;
+            }
+        }
+        return;
+    }
+    let entries = 1usize << w;
+    let raw_stripe = (TRSM_TABLE_BYTES / entries).max(64);
+    let max_stripe = (raw_stripe / 64) * 64;
+    let mut stripe_start = byte_start;
+    while stripe_start < byte_end {
+        let stripe_end = (stripe_start + max_stripe).min(byte_end);
+        let stripe_len = stripe_end - stripe_start;
+        // Only entry 0 is read before being overwritten in Gray-code order.
+        table[..stripe_len].fill(0);
+        let mut prev_gray = 0usize;
+        for ordinal in 1..entries {
+            let gray = ordinal ^ (ordinal >> 1);
+            let changed = (gray ^ prev_gray).trailing_zeros() as usize;
+            let prev_off = prev_gray * stripe_len;
+            let cur_off = gray * stripe_len;
+            table.copy_within(prev_off..prev_off + stripe_len, cur_off);
+            let src = &b.row(slab_start + changed)[stripe_start..stripe_end];
+            bits::xor_assign(&mut table[cur_off..cur_off + stripe_len], src);
+            prev_gray = gray;
+        }
+        for row in row_start..row_end {
+            let key = lu.row_selector(row, slab_start, w) as usize;
+            if key != 0 {
+                let off = key * stripe_len;
+                let dst = &mut b.live_row_mut(row)[stripe_start..stripe_end];
+                bits::xor_assign(dst, &table[off..off + stripe_len]);
+            }
+        }
+        stripe_start = stripe_end;
     }
 }
 
@@ -148,29 +359,29 @@ impl Ple {
             self.rows(),
             self.cols()
         );
-        let (rows, rank) = (self.rows(), self.rank());
+        let (rows, cols, rank) = (self.rows(), self.cols(), self.rank());
         for row in 0..rows {
             out.zero_row(row);
         }
         let lu = self.lu_matrix();
-        for piv in 0..rank {
-            // Copy the U echelon row; the stored L multipliers below the
-            // diagonal (permuted columns `0..piv`) are not part of the
-            // echelon form and must not enter the back-substitution.
-            out.copy_row_from(piv, lu, piv);
-            let cols = out.cols();
-            bits::clear_range(out.live_row_mut(piv), cols, 0, piv);
-        }
-        out.apply_col_perm_inv(self.q_perm());
-        for piv in (0..rank).rev() {
-            let pivot_col = self.q_perm().image_at(piv);
-            for row in 0..piv {
-                if out.get(row, pivot_col) {
-                    let (row_dst, row_src) = out.two_live_rows(row, piv);
-                    bits::xor_assign(row_dst, row_src);
-                }
+        if rank < cols {
+            // Row operations commute with `Q⁻¹`, so solve `U₁₁·X = U₁₂` on
+            // the byte suffix before restoring the unit diagonal and columns.
+            let byte_start = rank / 8;
+            let byte_end = out.row_bytes();
+            let low_mask = 0xFFu8 << (rank - byte_start * 8);
+            for piv in 0..rank {
+                let src = &lu.row(piv)[byte_start..byte_end];
+                let dst = &mut out.live_row_mut(piv)[byte_start..byte_end];
+                dst.copy_from_slice(src);
+                dst[0] &= low_mask;
             }
+            trsm_upper_unit_suffix(out, lu, rank, byte_start, byte_end);
         }
+        for piv in 0..rank {
+            out.set(piv, piv, true);
+        }
+        out.apply_col_perm_inv_rows(self.q_perm(), rank);
     }
 
     /// A basis of the right kernel `A·x = 0`, written into `out`
@@ -208,7 +419,7 @@ impl Ple {
             out.set(rank + col, col, true);
         }
         let lu = self.lu_matrix();
-        for piv in (0..rank).rev() {
+        for piv in 0..rank {
             bits::copy_range_into(
                 out.live_row_mut(piv),
                 nullity,
@@ -217,12 +428,8 @@ impl Ple {
                 rank,
                 lu.row(piv),
             );
-            let lu_row = lu.row(piv);
-            for_each_set_bit(lu_row, piv + 1, rank, |term| {
-                let (row_dst, row_src) = out.two_live_rows(piv, term);
-                bits::xor_assign(row_dst, row_src);
-            });
         }
+        trsm_upper_unit(out, lu, rank);
         // x = Q·z: un-permute the solution entries across all columns.
         out.apply_row_perm_inv(self.q_perm());
     }
@@ -282,14 +489,9 @@ impl Ple {
             ws.copy_row_from(row, rhs, row);
         }
         ws.apply_row_perm(self.p_perm());
-        // Forward substitution through the unit triangle L: b̂ = L⁻¹(P·b).
-        for row in 0..rows {
-            let top = row.min(rank);
-            for_each_set_bit(lu.row(row), 0, top, |src| {
-                let (row_dst, row_src) = ws.two_live_rows(row, src);
-                bits::xor_assign(row_dst, row_src);
-            });
-        }
+        // Forward substitution through the unit triangle L: b̂ = L⁻¹(P·b),
+        // fusing dependent tail rows `rank..rows` in the same pass.
+        trsm_lower_unit(ws, lu, rank, rows);
         // Consistency: the eliminated tail rows must vanish on the right.
         for row in rank..rows {
             if !ws.row_is_zero(row) {
@@ -299,17 +501,13 @@ impl Ple {
             }
         }
         // Back substitution through U into the permuted solution order.
-        for row in 0..cols {
+        for row in rank..cols {
             out.zero_row(row);
         }
-        for piv in (0..rank).rev() {
+        for piv in 0..rank {
             out.copy_row_from(piv, ws, piv);
-            for_each_set_bit(lu.row(piv), piv + 1, rank, |term| {
-                let (row_dst, row_src) = out.two_live_rows(piv, term);
-                bits::xor_assign(row_dst, row_src);
-            });
-            // Pivot is one; no scaling.
         }
+        trsm_upper_unit(out, lu, rank);
         out.apply_row_perm_inv(self.q_perm());
         Ok(())
     }
@@ -422,19 +620,8 @@ impl Ple {
             out.set(row, row, true);
         }
         out.apply_row_perm(self.p_perm());
-        for row in 0..order {
-            for_each_set_bit(lu.row(row), 0, row, |src| {
-                let (row_dst, row_src) = out.two_live_rows(row, src);
-                bits::xor_assign(row_dst, row_src);
-            });
-        }
-        for piv in (0..order).rev() {
-            for_each_set_bit(lu.row(piv), piv + 1, order, |term| {
-                let (row_dst, row_src) = out.two_live_rows(piv, term);
-                bits::xor_assign(row_dst, row_src);
-            });
-            // Pivot is one; no scaling.
-        }
+        trsm_lower_unit(out, lu, order, order);
+        trsm_upper_unit(out, lu, order);
         out.apply_row_perm_inv(self.q_perm());
         Ok(())
     }

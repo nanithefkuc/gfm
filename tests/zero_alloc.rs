@@ -655,3 +655,137 @@ fn wave2_bits_single_solve_and_rect_with_kernel_do_not_allocate() {
     );
     black_box((kcol_gf8, kcol_m31));
 }
+
+#[test]
+fn wave3b_bits_m4ri_and_trsm_do_not_allocate() {
+    let _ = fgf::backend_for::<Gf8B>();
+
+    let n = 200usize;
+    let mut ple_scratch = BitPleScratch::new();
+    // Warm M4RI `PleScratch` on a rank-0 matrix above `M4RI_CROSSOVER`.
+    let mut b_ple = BitPle::decompose(BitMatrix::zeros(n, n).unwrap(), &mut ple_scratch);
+    assert_eq!(b_ple.rank(), 0);
+
+    // Dense full-rank `L * U` fixture of order 200.
+    let row_bytes = n.div_ceil(8);
+    let mut upper = vec![0u8; n * row_bytes];
+    for r in 0..n {
+        upper[r * row_bytes + r / 8] |= 1u8 << (r % 8);
+        for c in (r + 1)..n {
+            if (r * 7 + c * 3).is_multiple_of(5) {
+                upper[r * row_bytes + c / 8] |= 1u8 << (c % 8);
+            }
+        }
+    }
+    let mut data = vec![0u8; n * row_bytes];
+    for r in 0..n {
+        let dst = &mut data[r * row_bytes..(r + 1) * row_bytes];
+        for term in 0..r {
+            if (r * 3 + term * 11).is_multiple_of(4) {
+                fgf::ops::bits::xor_assign(dst, &upper[term * row_bytes..(term + 1) * row_bytes]);
+            }
+        }
+        fgf::ops::bits::xor_assign(dst, &upper[r * row_bytes..(r + 1) * row_bytes]);
+    }
+    let b_full = BitMatrix::from_rows(n, n, &data).unwrap();
+
+    // Rank-deficient rectangular fixture for wide kernel & unaligned-rank RREF.
+    let (def_m, def_n, def_rank) = (200usize, 260usize, 185usize);
+    let def_rb = def_n.div_ceil(8);
+    let mut def_data = vec![0u8; def_m * def_rb];
+    for r in 0..def_rank {
+        let dst = &mut def_data[r * def_rb..(r + 1) * def_rb];
+        dst[r / 8] |= 1u8 << (r % 8);
+        for c in (r + 1)..def_n {
+            if (r * 5 + c * 13).is_multiple_of(7) {
+                dst[c / 8] |= 1u8 << (c % 8);
+            }
+        }
+    }
+    let b_def = BitMatrix::from_rows(def_m, def_n, &def_data).unwrap();
+    let mut b_def_ple =
+        BitPle::decompose(BitMatrix::zeros(def_m, def_n).unwrap(), &mut ple_scratch);
+    b_def_ple.redecompose(&b_def, &mut ple_scratch);
+    assert_eq!(b_def_ple.rank(), def_rank);
+
+    // Narrow-nullity fixture exercising the stack `[u64; 256]` kernel path.
+    let (nk_m, nk_n) = (180usize, 200usize);
+    let nk_rb = nk_n.div_ceil(8);
+    let mut nk_data = vec![0u8; nk_m * nk_rb];
+    for r in 0..nk_m {
+        let dst = &mut nk_data[r * nk_rb..(r + 1) * nk_rb];
+        dst[r / 8] |= 1u8 << (r % 8);
+        for c in (r + 1)..nk_n {
+            if (r * 11 + c * 3).is_multiple_of(6) {
+                dst[c / 8] |= 1u8 << (c % 8);
+            }
+        }
+    }
+    let b_nk = BitMatrix::from_rows(nk_m, nk_n, &nk_data).unwrap();
+    let b_nk_ple = BitPle::decompose(b_nk, &mut ple_scratch);
+    assert_eq!(b_nk_ple.rank(), nk_m);
+
+    // Pre-size RHS, output, and per-width solve scratches.
+    let rhs16 = BitMatrix::from_rows(n, 16, &noise(n * 2, 0x3B10)).unwrap();
+    let rhs128 = BitMatrix::from_rows(n, 128, &noise(n * 16, 0x3B11)).unwrap();
+    let rhs1100 = BitMatrix::from_rows(n, 1100, &noise(n * 1100usize.div_ceil(8), 0x3B12)).unwrap();
+    let mut sol16 = BitMatrix::zeros(n, 16).unwrap();
+    let mut sol128 = BitMatrix::zeros(n, 128).unwrap();
+    let mut sol1100 = BitMatrix::zeros(n, 1100).unwrap();
+    let mut scratch16 = BitSolveScratch::new();
+    let mut scratch128 = BitSolveScratch::new();
+    let mut scratch1100 = BitSolveScratch::new();
+    let mut inv_out = BitMatrix::zeros(n, n).unwrap();
+    let mut rref_sq = BitMatrix::zeros(n, n).unwrap();
+    let mut rref_def = BitMatrix::zeros(def_m, def_n).unwrap();
+    let mut kern_wide = BitMatrix::zeros(def_n, def_n - def_rank).unwrap();
+    let mut kern_narrow = BitMatrix::zeros(nk_n, nk_n - nk_m).unwrap();
+
+    // Warm each solve scratch on the rank-0 factorization first.
+    let zero16 = BitMatrix::zeros(n, 16).unwrap();
+    let zero128 = BitMatrix::zeros(n, 128).unwrap();
+    let zero1100 = BitMatrix::zeros(n, 1100).unwrap();
+    b_ple
+        .solve_into(&zero16, &mut sol16, &mut scratch16)
+        .unwrap();
+    b_ple
+        .solve_into(&zero128, &mut sol128, &mut scratch128)
+        .unwrap();
+    b_ple
+        .solve_into(&zero1100, &mut sol1100, &mut scratch1100)
+        .unwrap();
+
+    let start = alloc_count();
+    b_ple.redecompose(&b_full, &mut ple_scratch);
+    b_ple
+        .solve_into(&rhs16, &mut sol16, &mut scratch16)
+        .unwrap();
+    b_ple
+        .solve_into(&rhs128, &mut sol128, &mut scratch128)
+        .unwrap();
+    b_ple
+        .solve_into(&rhs1100, &mut sol1100, &mut scratch1100)
+        .unwrap();
+    b_ple.inverse_into(&mut inv_out).unwrap();
+    b_ple.rref_into(&mut rref_sq);
+    b_def_ple.redecompose(&b_def, &mut ple_scratch);
+    b_def_ple.right_kernel_into(&mut kern_wide);
+    b_def_ple.rref_into(&mut rref_def);
+    b_nk_ple.right_kernel_into(&mut kern_narrow);
+    assert_eq!(
+        alloc_count() - start,
+        0,
+        "Wave 3B M4RI redecompose or TRSM allocated in steady state"
+    );
+    assert_eq!(b_ple.rank(), n);
+    black_box((
+        sol16,
+        sol128,
+        sol1100,
+        inv_out,
+        rref_sq,
+        rref_def,
+        kern_wide,
+        kern_narrow,
+    ));
+}

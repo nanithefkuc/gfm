@@ -44,15 +44,49 @@ fn dense_rect<F: FieldBuffer>(rows: usize, cols: usize, seed: u64) -> Matrix<F> 
     matrix
 }
 
-fn bit_matrix(n: usize, seed: u64) -> BitMatrix {
+fn bit_rect(rows: usize, cols: usize, seed: u64) -> BitMatrix {
     let mut state = seed;
-    let mut matrix = BitMatrix::zeros(n, n).unwrap();
-    for row in 0..n {
-        for col in 0..n {
+    let mut matrix = BitMatrix::zeros(rows, cols).unwrap();
+    for row in 0..rows {
+        for col in 0..cols {
             matrix.set(row, col, next(&mut state) >> 63 != 0);
         }
     }
     matrix
+}
+
+fn bit_matrix(n: usize, seed: u64) -> BitMatrix {
+    bit_rect(n, n, seed)
+}
+
+/// A dense full-rank `n × n` GF(2) matrix as a unit-lower times unit-upper
+/// product, exercising both `L` and `U` during substitution.
+fn full_rank_bit_matrix(n: usize, seed: u64) -> BitMatrix {
+    let mut state = seed | 1;
+    let row_bytes = n.div_ceil(8);
+    let mut upper = vec![0u8; n * row_bytes];
+    for row in 0..n {
+        let u_row = &mut upper[row * row_bytes..(row + 1) * row_bytes];
+        u_row[row / 8] |= 1u8 << (row % 8);
+        for col in (row + 1)..n {
+            if next(&mut state) >> 63 != 0 {
+                u_row[col / 8] |= 1u8 << (col % 8);
+            }
+        }
+    }
+    let mut data = vec![0u8; n * row_bytes];
+    for row in 0..n {
+        let dst = &mut data[row * row_bytes..(row + 1) * row_bytes];
+        for term in 0..row {
+            if next(&mut state) >> 63 != 0 {
+                let src = &upper[term * row_bytes..(term + 1) * row_bytes];
+                ops::bits::xor_assign(dst, src);
+            }
+        }
+        let diag = &upper[row * row_bytes..(row + 1) * row_bytes];
+        ops::bits::xor_assign(dst, diag);
+    }
+    BitMatrix::from_rows(n, n, &data).unwrap()
 }
 
 /// A full-rank `n × n` matrix as a unit-lower times unit-upper product,
@@ -155,7 +189,7 @@ fn bench_bits(c: &mut Criterion) {
     let mut group = c.benchmark_group("bits_m4ri");
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(3));
-    for n in [64usize, 128, 160, 192, 224, 256, 384, 512, 1024] {
+    for n in [64usize, 96, 128, 160, 192, 256, 512, 1024] {
         let matrix = bit_matrix(n, 0x4A41 ^ n as u64);
         group.bench_with_input(BenchmarkId::new("plain", n), &n, |b, _| {
             let mut scratch = BitPleScratch::new();
@@ -176,6 +210,19 @@ fn bench_bits(c: &mut Criterion) {
             });
         });
     }
+    let rect = bit_rect(128, 1024, 0x4A41 ^ (128u64 << 16) ^ 1024);
+    group.bench_with_input(BenchmarkId::new("plain", "128x1024"), &rect, |b, m| {
+        let mut scratch = BitPleScratch::new();
+        b.iter(|| {
+            black_box(BitPle::decompose_plain(black_box(m.clone()), &mut scratch));
+        });
+    });
+    group.bench_with_input(BenchmarkId::new("m4ri", "128x1024"), &rect, |b, m| {
+        let mut scratch = BitPleScratch::new();
+        b.iter(|| {
+            black_box(BitPle::decompose_m4ri(black_box(m.clone()), &mut scratch));
+        });
+    });
     group.finish();
 
     let mut group = c.benchmark_group("bits_ple");
@@ -269,16 +316,8 @@ fn bench_bits_solve(c: &mut Criterion) {
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(3));
     for n in [64usize, 128, 256, 512, 1024] {
-        let mut matrix = BitMatrix::zeros(n, n).unwrap();
-        let mut state = 0x5017 ^ n as u64;
-        for row in 0..n {
-            matrix.set(row, row, true);
-            for col in (row + 1)..n {
-                if next(&mut state) >> 63 != 0 {
-                    matrix.set(row, col, true);
-                }
-            }
-        }
+        let matrix = full_rank_bit_matrix(n, 0x5017 ^ n as u64);
+        let mut state = 0x5017_8855 ^ n as u64;
         let mut rhs = BitMatrix::zeros(n, 1).unwrap();
         for row in 0..n {
             rhs.set(row, 0, next(&mut state) >> 63 != 0);

@@ -85,6 +85,14 @@ name = "rfc_scale"
 harness = false
 
 [[bench]]
+name = "incremental"
+harness = false
+
+[[bench]]
+name = "bits_ops"
+harness = false
+
+[[bench]]
 name = "tuning"
 harness = false
 required-features = ["internals"]

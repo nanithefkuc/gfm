@@ -728,6 +728,7 @@ fn redecompose_matches_fresh_across_plain_and_multistripe_m4ri() {
         (0, 0, 0),
         (13, 17, 9),
         (64, 64, 64),
+        (100, 120, 80),
         (200, 1153, 147),
         (205, 1027, 199),
     ] {
@@ -760,7 +761,7 @@ fn redecompose_matches_fresh_across_plain_and_multistripe_m4ri() {
         fresh.q().apply(&mut q_f);
         assert_eq!(q_r, q_f);
 
-        if m >= 192 {
+        if m >= 96 {
             let plain = Ple::decompose_plain(bit_matrix(&a2, n), &mut PleScratch::new());
             assert_eq!(naive_of(reused.lu()), naive_of(plain.lu()));
             assert_eq!(reused.rank(), plain.rank());
@@ -1106,4 +1107,318 @@ fn solve_inconsistent_and_e3_panics_for_single_and_multi_rhs() {
         }),
     );
     assert_eq!(sentinel, before);
+}
+
+/// Dense `L * U` matrix of exact rank `rank` using packed XORs for fast
+/// wide-TRSM and suffix-RREF tests.
+fn dense_bit_lu(rows: usize, cols: usize, rank: usize, seed: u64) -> BitMatrix {
+    let mut st = seed | 1;
+    let row_bytes = cols.div_ceil(8);
+    let mut upper = vec![0u8; rank * row_bytes];
+    for r in 0..rank {
+        let u_row = &mut upper[r * row_bytes..(r + 1) * row_bytes];
+        u_row[r / 8] |= 1u8 << (r % 8);
+        for c in (r + 1)..cols {
+            if draw(&mut st, 2) == 1 {
+                u_row[c / 8] |= 1u8 << (c % 8);
+            }
+        }
+    }
+    let mut data = vec![0u8; rows * row_bytes];
+    for r in 0..rows {
+        let dst = &mut data[r * row_bytes..(r + 1) * row_bytes];
+        let limit = r.min(rank);
+        for term in 0..limit {
+            if draw(&mut st, 2) == 1 {
+                fgf::ops::bits::xor_assign(dst, &upper[term * row_bytes..(term + 1) * row_bytes]);
+            }
+        }
+        if r < rank {
+            fgf::ops::bits::xor_assign(dst, &upper[r * row_bytes..(r + 1) * row_bytes]);
+        }
+    }
+    let mut m = BitMatrix::from_rows(rows, cols, &data).unwrap();
+    // Apply deterministic row and column swaps so P and Q are non-identity.
+    for i in 0..rows {
+        let j = i + draw(&mut st, rows - i);
+        m.swap_rows(i, j);
+    }
+    let col_swaps = cols.min(48);
+    for _ in 0..col_swaps {
+        if cols >= 2 {
+            let c0 = draw(&mut st, cols);
+            let c1 = draw(&mut st, cols);
+            if c0 != c1 {
+                for r in 0..rows {
+                    let b0 = m.get(r, c0);
+                    let b1 = m.get(r, c1);
+                    if b0 != b1 {
+                        m.set(r, c0, b1);
+                        m.set(r, c1, b0);
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Fast GF(2) product `A * X` using row XORs.
+fn bit_mul_fast(a: &BitMatrix, x: &BitMatrix) -> BitMatrix {
+    let cols = x.cols();
+    let row_bytes = cols.div_ceil(8);
+    let mut out = vec![0u8; a.rows() * row_bytes];
+    for r in 0..a.rows() {
+        let dst = &mut out[r * row_bytes..(r + 1) * row_bytes];
+        for k in 0..a.cols() {
+            if a.get(r, k) {
+                fgf::ops::bits::xor_assign(dst, x.row(k));
+            }
+        }
+    }
+    BitMatrix::from_rows(a.rows(), cols, &out).unwrap()
+}
+
+fn random_bits(rows: usize, cols: usize, seed: u64) -> BitMatrix {
+    let row_bytes = cols.div_ceil(8);
+    let data = noise(rows * row_bytes, seed);
+    BitMatrix::from_rows(rows, cols, &data).unwrap()
+}
+
+fn assert_bit_rref_reduced(rref: &BitMatrix, rank: usize, profile: &[usize]) {
+    let (rows, cols) = (rref.rows(), rref.cols());
+    for r in rank..rows {
+        assert!(
+            rref.row(r).iter().all(|&b| b == 0),
+            "tail row {r} is nonzero"
+        );
+    }
+    assert_eq!(profile.len(), rank);
+    for (piv, &pcol) in profile.iter().enumerate() {
+        assert!(rref.get(piv, pcol), "missing pivot ({piv}, {pcol})");
+        for c in 0..pcol {
+            assert!(
+                !rref.get(piv, c),
+                "nonzero before pivot ({piv}, {c}) for pcol={pcol}"
+            );
+        }
+        for r in 0..rows {
+            if r != piv {
+                assert!(!rref.get(r, pcol), "pivot col {pcol} dirty at row {r}");
+            }
+        }
+    }
+    assert!(rank <= cols);
+}
+
+#[test]
+fn trsm_solve_all_widths_rank_deficient_and_overdetermined() {
+    let mut ple_scratch = PleScratch::new();
+    let mut scratch = SolveScratch::new();
+    let widths = [0usize, 1, 2, 8, 63, 64, 65, 128, 257, 1100];
+
+    for (m, n, rank) in [
+        (100, 100, 100),
+        (100, 100, 73),
+        (140, 100, 100),
+        (140, 100, 65),
+        (100, 140, 63),
+    ] {
+        let a = dense_bit_lu(m, n, rank, 0x3B01 ^ ((m << 10 | n | rank << 20) as u64));
+        let ple = Ple::decompose(a.clone(), &mut ple_scratch);
+        assert_eq!(ple.rank(), rank);
+
+        for &nrhs in &widths {
+            // Skip 1100 on all-but-one shape to keep test runtime snappy.
+            if nrhs == 1100 && (m, n, rank) != (100, 100, 100) {
+                continue;
+            }
+            let x_true = random_bits(n, nrhs, 0x3B02 ^ nrhs as u64 ^ (m as u64) << 8);
+            let b = bit_mul_fast(&a, &x_true);
+            let mut out = random_bits(n, nrhs, 0x3B03 ^ nrhs as u64);
+            if n >= 2 {
+                out.swap_rows(0, n - 1);
+            }
+            ple.solve_into(&b, &mut out, &mut scratch).unwrap();
+            assert_eq!(
+                bit_mul_fast(&a, &out),
+                b,
+                "A*x != b at ({m},{n},r{rank},nrhs={nrhs})"
+            );
+        }
+    }
+
+    // Inconsistency leaves `out` untouched on both u64 and wide-striped paths.
+    let a = dense_bit_lu(130, 100, 95, 0x3B99);
+    let ple = Ple::decompose(a.clone(), &mut ple_scratch);
+    let bad_row = (0..130).find(|r| !ple.pivot_rows().contains(r)).unwrap();
+    for nrhs in [64usize, 128] {
+        let x_true = random_bits(100, nrhs, 0x3B9A ^ nrhs as u64);
+        let mut b = bit_mul_fast(&a, &x_true);
+        b.set(bad_row, nrhs - 1, !b.get(bad_row, nrhs - 1));
+        let mut out = random_bits(100, nrhs, 0x3B9B ^ nrhs as u64);
+        out.swap_rows(0, 99);
+        let before = out.clone();
+        let err = ple.solve_into(&b, &mut out, &mut scratch).unwrap_err();
+        assert!(!ple.pivot_rows().contains(&err.row) && err.row < 130);
+        assert_eq!(out, before);
+    }
+}
+
+#[test]
+fn trsm_inverse_kernel_and_rref_wide_and_suffix() {
+    let mut ple_scratch = PleScratch::new();
+
+    // Inverse across u64 and wide striped M4RI TRSM paths.
+    let inv0 = Ple::decompose(zeros(0, 0), &mut ple_scratch);
+    let mut out0 = zeros(0, 0);
+    inv0.inverse_into(&mut out0).unwrap();
+    for n in [1usize, 2, 64, 65, 128, 200, 256] {
+        let a = dense_bit_lu(n, n, n, 0x3C01 ^ n as u64);
+        let ple = Ple::decompose(a.clone(), &mut ple_scratch);
+        assert_eq!(ple.rank(), n);
+        let mut inv = zeros(n, n);
+        if n >= 2 {
+            inv.swap_rows(0, n - 1);
+        }
+        ple.inverse_into(&mut inv).unwrap();
+        let eye = BitMatrix::identity(n).unwrap();
+        assert_eq!(bit_mul_fast(&a, &inv), eye, "A*A^-1 != I at n={n}");
+        assert_eq!(bit_mul_fast(&inv, &a), eye, "A^-1*A != I at n={n}");
+    }
+
+    // Right kernel across narrow and multi-stripe nullities.
+    for (m, n, rank) in [
+        (64, 65, 64),
+        (100, 108, 100),
+        (100, 164, 100),
+        (100, 165, 100),
+        (120, 248, 120),
+        (200, 457, 200),
+        (200, 300, 180),
+    ] {
+        let a = dense_bit_lu(m, n, rank, 0x3D01 ^ ((m << 10 | n | rank << 20) as u64));
+        let ple = Ple::decompose(a.clone(), &mut ple_scratch);
+        assert_eq!(ple.rank(), rank);
+        let nullity = n - rank;
+        let mut k = random_bits(n, nullity, 0x3D02 ^ nullity as u64);
+        if n >= 2 {
+            k.swap_rows(0, n - 1);
+        }
+        ple.right_kernel_into(&mut k);
+        assert_eq!(bit_mul_fast(&a, &k), zeros(m, nullity));
+        assert_eq!(Ple::decompose(k, &mut ple_scratch).rank(), nullity);
+    }
+
+    // RREF across rank == cols, byte-aligned & unaligned ranks, multi-stripe
+    // suffix, dead leading columns, and non-identity `out` row maps.
+    for (m, n, rank) in [
+        (128, 128, 128),
+        (200, 200, 200),
+        (200, 128, 128),
+        (100, 200, 63),
+        (100, 200, 64),
+        (100, 200, 65),
+        (200, 260, 192),
+        (200, 260, 195),
+        (200, 1300, 195),
+    ] {
+        let a = dense_bit_lu(m, n, rank, 0x3E01 ^ ((m << 10 | n | rank << 20) as u64));
+        let ple = Ple::decompose(a, &mut ple_scratch);
+        assert_eq!(ple.rank(), rank);
+        let mut rref = random_bits(m, n, 0x3E02 ^ ((m << 8 | n) as u64));
+        if m >= 2 {
+            rref.swap_rows(0, m - 1);
+        }
+        ple.rref_into(&mut rref);
+        assert_bit_rref_reduced(&rref, rank, ple.col_rank_profile());
+        if (m, n) == (100, 200) && rank == 63 {
+            // Also spot-check bit-for-bit against dense RREF at M4RI scale.
+            let small_a = naive_with_rank(40, 55, 33, 0x3E55);
+            let b_ple = Ple::decompose(bit_matrix(&small_a, 55), &mut ple_scratch);
+            let d_ple = DensePle::decompose(dense_matrix(&small_a, 55));
+            let mut rb = zeros(40, 55);
+            let mut rd = Matrix::<Gf8B>::zeros(40, 55).unwrap();
+            b_ple.rref_into(&mut rb);
+            d_ple.rref_into(&mut rd);
+            assert_bits_eq(&rb, &rd, "rref suffix vs dense");
+        }
+    }
+
+    // Dead leading columns at M4RI scale with unaligned rank.
+    let (m, n, dead, rank) = (120usize, 160usize, 19usize, 97usize);
+    let inner = dense_bit_lu(m, n - dead, rank, 0x3E99);
+    let mut with_dead = zeros(m, n);
+    for r in 0..m {
+        for c in 0..(n - dead) {
+            if inner.get(r, c) {
+                with_dead.set(r, dead + c, true);
+            }
+        }
+    }
+    let ple = Ple::decompose(with_dead, &mut ple_scratch);
+    assert_eq!(ple.rank(), rank);
+    assert!(ple.col_rank_profile().iter().all(|&c| c >= dead));
+    let mut rref = zeros(m, n);
+    rref.swap_rows(0, m - 1);
+    ple.rref_into(&mut rref);
+    assert_bit_rref_reduced(&rref, rank, ple.col_rank_profile());
+}
+
+#[test]
+fn m4ri_adaptive_table_skip_and_short_panel_match_plain() {
+    // 1. Just above lowered M4RI_CROSSOVER (96) with rank deficiency.
+    let a1 = dense_bit_lu(100, 120, 80, 0x3F01);
+    // 2. Sparse zero-column gaps forcing short panels (pivots < wend - wstart)
+    //    and pivots in {1, 2} (triggering table-build skip fallback).
+    let mut a2 = zeros(100, 100);
+    for &(r, c) in &[
+        (0, 1),
+        (50, 1),
+        (1, 9),
+        (60, 9),
+        (2, 10),
+        (70, 10),
+        (3, 25),
+        (80, 25),
+    ] {
+        a2.set(r, c, true);
+    }
+    for r in 4..48 {
+        a2.set(r, 30 + (r - 4), true);
+        a2.set(r + 48, 30 + (r - 4), true);
+    }
+    // 3. Tall matrix hitting `adaptive_slab_width(1030) == 8`.
+    let a3 = dense_bit_lu(1030, 12, 12, 0x3F03);
+    // 4. Square matrix stepping through w = 6 -> 5 -> 4 and tail fallback.
+    let a4 = dense_bit_lu(300, 300, 250, 0x3F04);
+
+    for (label, mat) in [
+        ("crossover", a1),
+        ("short_panel", a2),
+        ("tall_w8", a3),
+        ("step", a4),
+    ] {
+        let (m, n) = (mat.rows(), mat.cols());
+        let plain = Ple::decompose_plain(mat.clone(), &mut PleScratch::new());
+        let m4ri = Ple::decompose_m4ri(mat, &mut PleScratch::new());
+        assert_eq!(m4ri.rank(), plain.rank(), "{label} rank");
+        assert_eq!(m4ri.pivot_rows(), plain.pivot_rows(), "{label} row_profile");
+        assert_eq!(
+            m4ri.col_rank_profile(),
+            plain.col_rank_profile(),
+            "{label} col_profile"
+        );
+        assert_eq!(m4ri.lu(), plain.lu(), "{label} lu");
+        let mut p_m: Vec<usize> = (0..m).collect();
+        let mut p_p = p_m.clone();
+        m4ri.p().apply(&mut p_m);
+        plain.p().apply(&mut p_p);
+        assert_eq!(p_m, p_p, "{label} p");
+        let mut q_m: Vec<usize> = (0..n).collect();
+        let mut q_p = q_m.clone();
+        m4ri.q().apply(&mut q_m);
+        plain.q().apply(&mut q_p);
+        assert_eq!(q_m, q_p, "{label} q");
+    }
 }

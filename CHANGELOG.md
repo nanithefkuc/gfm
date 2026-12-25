@@ -26,6 +26,10 @@ All notable changes to this project are documented here. The format follows
   `gfm::dense::Ple::right_kernel_for_column_into` (skipping zero accumulators
   and un-permuting only the `0..rank` column-swap prefix), and delegated
   `gfm::dense::Ple::redecompose` to `redecompose_rect_with`.
+- Added adaptive M4RI slab widths, trailing-row cutoffs that skip Gray-table
+  construction on small remainders, blocked triangular substitution for wide
+  right-hand sides in `gfm::bits`, and dedicated `bits_ops` and `incremental`
+  benchmarks. [#78](https://github.com/nanithefkuc/gfm/issues/78).
 
 ## [2.3.0] - 2026-12-20
 
