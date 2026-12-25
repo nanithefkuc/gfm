@@ -30,10 +30,25 @@ pub(crate) const SLAB_WIDTH: usize = 8;
 /// from the plain masked range XOR to the M4RI combination table.
 ///
 /// Tunable algorithm crossover for paired native sweeps.
-pub(crate) const M4RI_CROSSOVER: usize = 192;
+pub(crate) const M4RI_CROSSOVER: usize = 96;
 
 /// Target L1D byte budget for one M4RI combination-table stripe.
 pub(crate) const M4RI_TABLE_BUDGET_BYTES: usize = 32 * 1024;
+
+/// Branchless adaptive slab width in `[4, SLAB_WIDTH]` from remaining rows.
+#[inline]
+pub(crate) fn adaptive_slab_width(rem_rows: usize) -> usize {
+    (rem_rows.max(1).ilog2() as usize)
+        .saturating_sub(2)
+        .clamp(4, SLAB_WIDTH)
+}
+
+/// Closed-form break-even guard for building a `2^pivots - 1` Gray-code table
+/// instead of applying plain row XORs directly.
+#[inline]
+pub(crate) fn should_use_m4ri_table(pivots: usize, trailing_rows: usize) -> bool {
+    pivots >= 3 && trailing_rows * (pivots - 2) >= 4 * ((1usize << pivots) - 1)
+}
 
 /// A rank-revealing `P·A·Q = L·U` decomposition over GF(2).
 ///
@@ -103,12 +118,12 @@ impl Ple {
     /// Decomposes `a`, consuming its storage.
     #[must_use]
     pub fn decompose(a: BitMatrix, scratch: &mut PleScratch) -> Self {
-        let mode = if a.rows().min(a.cols()) >= M4RI_CROSSOVER {
-            BulkMode::M4ri
+        let (panel, mode) = if a.rows().min(a.cols()) >= M4RI_CROSSOVER {
+            (None, BulkMode::M4ri)
         } else {
-            BulkMode::Plain
+            (Some(SLAB_WIDTH), BulkMode::Plain)
         };
-        Self::decompose_impl(a, SLAB_WIDTH, mode, scratch)
+        Self::decompose_impl(a, panel, mode, scratch)
     }
 
     /// Reuses this decomposition's storage for another matrix of the same
@@ -137,12 +152,12 @@ impl Ple {
         for row in 0..rows {
             self.lu.copy_row_from(row, matrix, row);
         }
-        let mode = if rows.min(cols) >= M4RI_CROSSOVER {
-            BulkMode::M4ri
+        let (panel, mode) = if rows.min(cols) >= M4RI_CROSSOVER {
+            (None, BulkMode::M4ri)
         } else {
-            BulkMode::Plain
+            (Some(SLAB_WIDTH), BulkMode::Plain)
         };
-        self.redecompose_impl(SLAB_WIDTH, mode, scratch);
+        self.redecompose_impl(panel, mode, scratch);
     }
 
     /// Decomposes with an explicit panel width. The result is independent of
@@ -154,26 +169,26 @@ impl Ple {
         scratch: &mut PleScratch,
         panel_width: usize,
     ) -> Self {
-        Self::decompose_impl(a, panel_width.max(1), BulkMode::Plain, scratch)
+        Self::decompose_impl(a, Some(panel_width.max(1)), BulkMode::Plain, scratch)
     }
 
     /// Forces the untabled AXPY-style trailing update.
     #[must_use]
     #[allow(dead_code)] // Reached through the `internals` facade.
     pub(crate) fn decompose_plain(a: BitMatrix, scratch: &mut PleScratch) -> Self {
-        Self::decompose_impl(a, SLAB_WIDTH, BulkMode::Plain, scratch)
+        Self::decompose_impl(a, Some(SLAB_WIDTH), BulkMode::Plain, scratch)
     }
 
     /// Forces the M4RI combination-table trailing update.
     #[must_use]
     #[allow(dead_code)] // Reached through the `internals` facade.
     pub(crate) fn decompose_m4ri(a: BitMatrix, scratch: &mut PleScratch) -> Self {
-        Self::decompose_impl(a, SLAB_WIDTH, BulkMode::M4ri, scratch)
+        Self::decompose_impl(a, None, BulkMode::M4ri, scratch)
     }
 
     fn decompose_impl(
         mat: BitMatrix,
-        panel: usize,
+        fixed_panel: Option<usize>,
         mode: BulkMode,
         scratch: &mut PleScratch,
     ) -> Self {
@@ -186,18 +201,34 @@ impl Ple {
             row_profile: Vec::with_capacity(rows),
             col_profile: Vec::with_capacity(cols),
         };
-        decomposition.redecompose_impl(panel, mode, scratch);
+        decomposition.redecompose_impl(fixed_panel, mode, scratch);
         decomposition
     }
 
-    fn redecompose_impl(&mut self, panel: usize, mode: BulkMode, scratch: &mut PleScratch) {
+    fn redecompose_impl(
+        &mut self,
+        fixed_panel: Option<usize>,
+        mode: BulkMode,
+        scratch: &mut PleScratch,
+    ) {
         let (rows, cols) = (self.lu.rows(), self.lu.cols());
+        if matches!(mode, BulkMode::M4ri) {
+            // Pre-reserve once M4RI activates so a rank-0 warm-up stays
+            // allocation-free when a later `redecompose` builds tables.
+            scratch
+                .keys
+                .reserve(rows.saturating_sub(scratch.keys.len()));
+            scratch
+                .table
+                .reserve(M4RI_TABLE_BUDGET_BYTES.saturating_sub(scratch.table.len()));
+        }
         self.p.reset_identity();
         self.q.reset_identity();
         let limit = rows.min(cols);
         let mut frontier = 0; // pivot frontier
         let mut wstart = 0; // leftmost column position not known dead
         while frontier < limit && wstart < cols {
+            let panel = fixed_panel.unwrap_or_else(|| adaptive_slab_width(rows - frontier));
             let wend = (wstart + panel).min(cols);
             let pivots = factor_panel(
                 &mut self.lu,
@@ -213,7 +244,13 @@ impl Ple {
             } else {
                 bulk_update(&mut self.lu, frontier, pivots, wend, mode, scratch);
                 frontier += pivots;
-                wstart = frontier;
+                // A short panel already proved `[frontier, wend)` zero below
+                // the new frontier; skip straight past it.
+                wstart = if pivots < wend - wstart {
+                    wend
+                } else {
+                    frontier
+                };
             }
         }
         self.rank = frontier;
@@ -516,7 +553,9 @@ fn bulk_update(
             update_trailing_plain(mat, frontier, pivots, byte_start, byte_end, &plan);
         }
         BulkMode::M4ri => {
-            update_trailing_m4ri(mat, frontier, pivots, byte_start, byte_end, wend, scratch);
+            update_trailing_m4ri(
+                mat, frontier, pivots, byte_start, byte_end, wend, &plan, scratch,
+            );
         }
     }
 }
@@ -555,6 +594,9 @@ fn update_trailing_plain(
 /// Builds active-suffix pivot-row combination tables in Gray-code order over
 /// L1D-sized column stripes, then performs one table-row XOR per trailing
 /// row per stripe. Only entry `0` is zeroed before Gray-code filling.
+/// Low bits below `wend` are masked during table construction so every
+/// trailing-row update runs through unconditional [`bits::xor_assign`].
+#[allow(clippy::too_many_arguments)]
 fn update_trailing_m4ri(
     mat: &mut BitMatrix,
     frontier: usize,
@@ -562,13 +604,17 @@ fn update_trailing_m4ri(
     byte_start: usize,
     byte_end: usize,
     wend: usize,
+    plan: &bits::XorRange,
     scratch: &mut PleScratch,
 ) {
     let rows = mat.rows();
-    let cols = mat.cols();
     let trailing_start = frontier + pivots;
     let trailing_rows = rows - trailing_start;
     if trailing_rows == 0 {
+        return;
+    }
+    if !should_use_m4ri_table(pivots, trailing_rows) {
+        update_trailing_plain(mat, frontier, pivots, byte_start, byte_end, plan);
         return;
     }
     let suffix_bytes = byte_end - byte_start;
@@ -593,9 +639,7 @@ fn update_trailing_m4ri(
         } else {
             0
         };
-        let local_to = (stripe_end * 8).min(cols) - stripe_start * 8;
-        let full_stripe = local_from == 0 && local_to == stripe_len * 8;
-        let stripe_plan = bits::XorRange::new(stripe_len * 8, local_from, local_to);
+        let low_mask = 0xFFu8 << local_from;
 
         scratch.table.resize(entries * stripe_len, 0);
         // Only entry 0 is read before being overwritten in Gray-code order.
@@ -611,11 +655,8 @@ fn update_trailing_m4ri(
             );
             let pivot_slice = &mat.row(frontier + changed)[stripe_start..stripe_end];
             let entry_dst = &mut scratch.table[gray * stripe_len..(gray + 1) * stripe_len];
-            if full_stripe {
-                bits::xor_assign(entry_dst, pivot_slice);
-            } else {
-                bits::xor_range_with(entry_dst, &stripe_plan, pivot_slice);
-            }
+            bits::xor_assign(entry_dst, pivot_slice);
+            entry_dst[0] &= low_mask;
             previous_gray = gray;
         }
 
@@ -629,11 +670,7 @@ fn update_trailing_m4ri(
             if key != 0 {
                 let table_row = &scratch.table[key * stripe_len..(key + 1) * stripe_len];
                 let dst = &mut mat.live_row_mut(row)[stripe_start..stripe_end];
-                if full_stripe {
-                    bits::xor_assign(dst, table_row);
-                } else {
-                    bits::xor_range_with(dst, &stripe_plan, table_row);
-                }
+                bits::xor_assign(dst, table_row);
             }
         }
         stripe_start = stripe_end;

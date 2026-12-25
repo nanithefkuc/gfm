@@ -8,7 +8,8 @@
 //! once, through [`Matrix::compact_rows`].
 //!
 //! [`ViewMut`] is a cheap mutable re-borrow of the same state. It is supplied
-//! only as the callback argument of [`Ple::redecompose`](crate::dense::Ple::redecompose);
+//! only as the callback argument of [`Ple::redecompose`](crate::dense::Ple::redecompose)
+//! or [`Ple::redecompose_rect_with`](crate::dense::Ple::redecompose_rect_with);
 //! callers cannot construct one directly.
 
 use alloc::boxed::Box;
@@ -548,22 +549,31 @@ impl<F: FieldBuffer> Matrix<F> {
     /// that owns it.
     #[must_use]
     pub(crate) fn as_view_mut(&mut self) -> ViewMut<'_, F> {
-        // Destructure for disjoint field borrows: the data slice and the row
-        // map come from different fields of the same `&mut self`.
+        let (rows, cols) = (self.rows, self.cols);
+        self.as_rect_view_mut(rows, cols)
+    }
+
+    /// Borrows the top-left `rows × cols` logical submatrix as a mutable view
+    /// for the decomposition that owns it.
+    #[must_use]
+    pub(crate) fn as_rect_view_mut(&mut self, rows: usize, cols: usize) -> ViewMut<'_, F> {
+        debug_assert!(rows <= self.rows && cols <= self.cols);
+        // Destructure for disjoint field borrows: expose the full physical
+        // backing region because `map[..rows]` can reference any physical row
+        // in `0..self.rows` after prior row swaps.
         let Self {
             buf,
             off,
-            rows,
-            cols,
+            rows: backing_rows,
             pitch,
             map,
             ..
         } = self;
         ViewMut {
-            data: &mut buf[*off..*off + *rows * *pitch],
-            map,
-            rows: *rows,
-            cols: *cols,
+            data: &mut buf[*off..*off + *backing_rows * *pitch],
+            map: &mut map[..rows],
+            rows,
+            cols,
             pitch: *pitch,
             field: PhantomData,
         }
@@ -649,8 +659,10 @@ impl<F: FieldBuffer> Matrix<F> {
 /// A mutable borrow of a [`Matrix`]'s rows.
 ///
 /// A `ViewMut` is obtained solely as the callback argument of
-/// [`Ple::redecompose`](crate::dense::Ple::redecompose); the crate exposes no
-/// constructor, so a caller never holds one outside that closure.
+/// [`Ple::redecompose`](crate::dense::Ple::redecompose) or
+/// [`Ple::redecompose_rect_with`](crate::dense::Ple::redecompose_rect_with);
+/// the crate exposes no constructor, so a caller never holds one outside that
+/// closure.
 pub struct ViewMut<'a, F: FieldBuffer> {
     data: &'a mut [u8],
     map: &'a mut [usize],

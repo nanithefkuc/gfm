@@ -1478,3 +1478,322 @@ fn unit_only_strip_gather_matches_naive_for_gf8_and_mersenne31() {
     solve_upper_assign(&mut x_u, &crate_matrix::<Gf8B>(&u_n));
     assert_eq!(naive_mul(&u_n, &naive_of::<Gf8B>(&x_u)), rhs_u);
 }
+
+#[test]
+fn right_kernel_for_column_into_matches_full_kernel_and_invariants() {
+    use common::{Goldilocks, Mersenne31};
+
+    fn check_matrix<F: FieldBuffer>(a: &Naive<F>, ple: &Ple<F>, what: &str) {
+        let cols = ple.cols();
+        let rank = ple.rank();
+        let nullity = cols - rank;
+        let mut full_k = Matrix::<F>::zeros(cols, nullity).unwrap();
+        ple.right_kernel_into(&mut full_k);
+        let profile = ple.col_rank_profile();
+        let mut vec = vec![Elem::<F>::ZERO; cols];
+        let mut via_idx = vec![Elem::<F>::ZERO; cols];
+
+        // Also check `right_kernel_column_into` matches `full_k` for every free index.
+        for free_idx in 0..nullity {
+            let orig_col = ple.q().image_at(rank + free_idx);
+            assert!(
+                !profile.contains(&orig_col),
+                "{what}: free column {orig_col} is in profile"
+            );
+            ple.right_kernel_column_into(free_idx, &mut via_idx);
+            for r in 0..cols {
+                assert_eq!(via_idx[r], full_k.get(r, free_idx), "{what} idx {free_idx}");
+            }
+        }
+
+        // Check `right_kernel_for_column_into` on EVERY original free column.
+        for col in 0..cols {
+            if profile.contains(&col) {
+                continue;
+            }
+            let free_idx = (0..nullity)
+                .find(|&fi| ple.q().image_at(rank + fi) == col)
+                .expect("every free col has a column in right_kernel_into");
+            ple.right_kernel_for_column_into(col, &mut vec);
+            assert_eq!(vec[col], Elem::<F>::ONE, "{what}: x[{col}] != 1");
+            for (k, &xk) in vec.iter().enumerate().skip(col + 1) {
+                assert!(xk.is_zero(), "{what}: x[{k}] != 0 for k > {col}");
+            }
+            for r in 0..cols {
+                assert_eq!(
+                    vec[r],
+                    full_k.get(r, free_idx),
+                    "{what}: col={col} free_idx={free_idx} row={r}"
+                );
+            }
+            let col_mat: Naive<F> = vec.iter().map(|&v| vec![v]).collect();
+            let prod = naive_mul::<F>(a, &col_mat);
+            assert!(
+                prod.iter().flatten().all(|v| v.is_zero()),
+                "{what}: A*x != 0 for col={col}"
+            );
+        }
+    }
+
+    fn check_field<F: FieldBuffer>(seed: u64) {
+        // Explicit non-minimal crafted matrix:
+        // col 0 is zero (free, piv_limit = 0),
+        // col 1 is pivot 0,
+        // col 2 = c0 * col1 (free, c_star = 2 < rank = 2? No, rank = 2, col 2 between pivots 1 and 3!),
+        // col 3 is pivot 1 (independent of col 1),
+        // col 4 = combination of col 1 and col 3 (free, col > last_pivot = 3).
+        let one = Elem::<F>::ONE;
+        let two = one.add(one);
+        let three = two.add(one);
+        let zero = Elem::<F>::ZERO;
+        let crafted: Naive<F> = vec![
+            vec![zero, one, two, zero, three],
+            vec![zero, zero, zero, one, two],
+            vec![zero, one, two, one, two.add(three)],
+        ];
+        let crafted_ple = Ple::decompose(crate_matrix::<F>(&crafted));
+        assert_eq!(crafted_ple.col_rank_profile(), &[1, 3]);
+        check_matrix(&crafted, &crafted_ple, "crafted");
+
+        // Dead leading + middle free + trailing free, rectangular m > n, m < n, rank 0.
+        for &(m, n, rank) in &[
+            (6, 6, 0),
+            (5, 8, 0),
+            (8, 5, 3),
+            (5, 11, 4),
+            (12, 12, 5),
+            (17, 13, 7),
+        ] {
+            let mut a = naive_with_rank::<F>(m, n, rank, seed ^ ((m << 8 | n | rank << 16) as u64));
+            if rank > 0 && n >= 4 {
+                // Zero out col 0 so col 0 is guaranteed free whenever rank <= n - 1.
+                if rank < n {
+                    for row in &mut a {
+                        row[0] = zero;
+                    }
+                }
+            }
+            let ple = Ple::decompose(crate_matrix::<F>(&a));
+            check_matrix(&a, &ple, &format!("({m},{n},r{rank})"));
+        }
+
+        // Also check after `redecompose_rect_with`.
+        let mut ple = Ple::decompose(Matrix::<F>::zeros(24, 24).unwrap());
+        let a = naive_with_rank::<F>(9, 14, 6, seed ^ 0xCAFE);
+        ple.redecompose_rect_with(9, 14, |view| {
+            for r in 0..9 {
+                for c in 0..14 {
+                    view.set(r, c, a[r][c]);
+                }
+            }
+        });
+        check_matrix(&a, &ple, "after redecompose_rect_with");
+    }
+
+    check_field::<Gf8B>(0x2D01);
+    check_field::<Gf16>(0x2D02);
+    check_field::<Mersenne31>(0x2D03);
+    check_field::<Goldilocks>(0x2D04);
+}
+
+#[test]
+fn redecompose_rect_with_handles_swapped_map_and_poisoned_inactive_cells() {
+    use common::{Goldilocks, Mersenne31};
+    use gfm::internals::MatrixInternals;
+
+    fn check<F: FieldBuffer>(
+        cap_r: usize,
+        cap_c: usize,
+        act_r: usize,
+        act_c: usize,
+        rank: usize,
+        seed: u64,
+    ) {
+        // First build a matrix that forces row 0 to swap with row `cap_r - 1`
+        // (row 0..cap_r-1 zero in col 0, row cap_r-1 nonzero in col 0) while
+        // poisoning the entire backing buffer.
+        let mut init = Matrix::<F>::zeros(cap_r, cap_c).unwrap();
+        let poison = naive_noise::<F>(cap_r, cap_c, seed ^ 0xDEAD_BEEF);
+        for r in 0..cap_r {
+            for c in 0..cap_c {
+                init.set(r, c, poison[r][c]);
+            }
+            init.set(r, 0, Elem::<F>::ZERO);
+        }
+        init.set(cap_r - 1, 0, Elem::<F>::ONE);
+
+        let mut reused = Ple::decompose(init);
+        assert_eq!(
+            reused.lu().physical_row_index(0),
+            cap_r - 1,
+            "logical row 0 must point to last physical row"
+        );
+        let inactive_rows_before: Vec<Vec<u8>> = (act_r..cap_r)
+            .map(|r| reused.lu().row(r).to_vec())
+            .collect();
+
+        let active_naive = naive_with_rank::<F>(act_r, act_c, rank, seed);
+        reused.redecompose_rect_with(act_r, act_c, |view| {
+            assert_eq!((view.rows(), view.cols()), (act_r, act_c));
+            for r in 0..act_r {
+                for c in 0..act_c {
+                    assert!(view.get(r, c).is_zero(), "view cell ({r},{c}) not zeroed");
+                    view.set(r, c, active_naive[r][c]);
+                }
+            }
+        });
+
+        // Inactive logical rows beyond `act_r` must remain untouched.
+        for (idx, expected) in inactive_rows_before.iter().enumerate() {
+            assert_eq!(reused.lu().row(act_r + idx), expected.as_slice());
+        }
+
+        let fresh = Ple::decompose(crate_matrix::<F>(&active_naive));
+        assert_eq!((reused.rows(), reused.cols()), (act_r, act_c));
+        assert_eq!(reused.rank(), fresh.rank());
+        assert_eq!(reused.pivot_rows(), fresh.pivot_rows());
+        assert_eq!(reused.col_rank_profile(), fresh.col_rank_profile());
+
+        if act_r == act_c {
+            assert_eq!(reused.det(), fresh.det());
+            if reused.rank() == act_r {
+                let mut inv_r = Matrix::<F>::zeros(act_r, act_r).unwrap();
+                let mut inv_f = Matrix::<F>::zeros(act_r, act_r).unwrap();
+                reused.inverse_into(&mut inv_r).unwrap();
+                fresh.inverse_into(&mut inv_f).unwrap();
+                assert_eq!(inv_r, inv_f);
+            }
+        }
+
+        let mut rref_r = Matrix::<F>::zeros(act_r, act_c).unwrap();
+        let mut rref_f = Matrix::<F>::zeros(act_r, act_c).unwrap();
+        reused.rref_into(&mut rref_r);
+        fresh.rref_into(&mut rref_f);
+        assert_eq!(rref_r, rref_f);
+
+        let nullity = act_c - reused.rank();
+        let mut k_r = Matrix::<F>::zeros(act_c, nullity).unwrap();
+        let mut k_f = Matrix::<F>::zeros(act_c, nullity).unwrap();
+        reused.right_kernel_into(&mut k_r);
+        fresh.right_kernel_into(&mut k_f);
+        assert_eq!(k_r, k_f);
+
+        let mut col_buf = vec![Elem::<F>::ZERO; act_c];
+        for col in 0..act_c {
+            if reused.col_rank_profile().contains(&col) {
+                continue;
+            }
+            let free_idx = (0..nullity)
+                .find(|&fi| reused.q().image_at(reused.rank() + fi) == col)
+                .unwrap();
+            reused.right_kernel_for_column_into(col, &mut col_buf);
+            for r in 0..act_c {
+                assert_eq!(col_buf[r], k_r.get(r, free_idx));
+            }
+        }
+
+        if act_r > 0 && act_c > 0 {
+            let x_true = naive_noise::<F>(act_c, 2, seed ^ 0x5018);
+            let b_naive = naive_mul::<F>(&active_naive, &x_true);
+            let rhs = crate_matrix::<F>(&b_naive);
+            let mut sol_r = Matrix::<F>::zeros(act_c, 2).unwrap();
+            let mut sol_f = Matrix::<F>::zeros(act_c, 2).unwrap();
+            reused
+                .solve_into(&rhs, &mut sol_r, &mut SolveScratch::new())
+                .unwrap();
+            fresh
+                .solve_into(&rhs, &mut sol_f, &mut SolveScratch::new())
+                .unwrap();
+            assert_eq!(sol_r, sol_f);
+        }
+    }
+
+    for &(act_r, act_c, rank) in &[
+        (0, 0, 0),
+        (1, 1, 1),
+        (12, 20, 7),
+        (25, 13, 10),
+        (19, 19, 19),
+    ] {
+        check::<Gf8B>(40, 40, act_r, act_c, rank, 0xB400 + act_r as u64);
+        check::<Gf16>(40, 40, act_r, act_c, rank, 0xB500 + act_r as u64);
+        check::<Mersenne31>(40, 40, act_r, act_c, rank, 0xB600 + act_r as u64);
+        check::<Goldilocks>(40, 40, act_r, act_c, rank, 0xB700 + act_r as u64);
+    }
+}
+
+#[test]
+fn redecompose_rect_with_and_kernel_for_column_e3_panics() {
+    let mut ple = Ple::decompose(Matrix::<Gf8B>::identity(3).unwrap());
+    let mut called = false;
+    common::assert_panics_with(
+        "Ple::redecompose_rect_with",
+        std::panic::AssertUnwindSafe(|| {
+            ple.redecompose_rect_with(4, 3, |_| called = true);
+        }),
+    );
+    assert!(!called);
+    assert_eq!((ple.rows(), ple.cols(), ple.rank()), (3, 3, 3));
+
+    common::assert_panics_with(
+        "Ple::redecompose_rect_with",
+        std::panic::AssertUnwindSafe(|| {
+            ple.redecompose_rect_with(3, 4, |_| called = true);
+        }),
+    );
+    assert!(!called);
+    assert_eq!((ple.rows(), ple.cols(), ple.rank()), (3, 3, 3));
+
+    // OOB col, pivot col, and wrong out.len() all panic before writing `out`.
+    let one = Elem::<Gf8B>::ONE;
+    let zero = Elem::<Gf8B>::ZERO;
+    let a = vec![vec![zero, one, one], vec![zero, zero, one]];
+    let rk_ple = Ple::decompose(crate_matrix::<Gf8B>(&a));
+    assert_eq!(rk_ple.col_rank_profile(), &[1, 2]);
+
+    let mut sentinel = [Elem::<Gf8B>::from_raw(0xAB); 3];
+    common::assert_panics_with(
+        "Ple::right_kernel_for_column_into",
+        std::panic::AssertUnwindSafe(|| {
+            rk_ple.right_kernel_for_column_into(3, &mut sentinel);
+        }),
+    );
+    assert_eq!(sentinel, [Elem::<Gf8B>::from_raw(0xAB); 3]);
+
+    for &piv_col in rk_ple.col_rank_profile() {
+        common::assert_panics_with(
+            "Ple::right_kernel_for_column_into",
+            std::panic::AssertUnwindSafe(|| {
+                rk_ple.right_kernel_for_column_into(piv_col, &mut sentinel);
+            }),
+        );
+        assert_eq!(sentinel, [Elem::<Gf8B>::from_raw(0xAB); 3]);
+    }
+
+    let mut short = [Elem::<Gf8B>::from_raw(0xCD); 2];
+    common::assert_panics_with(
+        "Ple::right_kernel_for_column_into",
+        std::panic::AssertUnwindSafe(|| {
+            rk_ple.right_kernel_for_column_into(0, &mut short);
+        }),
+    );
+    assert_eq!(short, [Elem::<Gf8B>::from_raw(0xCD); 2]);
+
+    let mut long = [Elem::<Gf8B>::from_raw(0xEF); 4];
+    common::assert_panics_with(
+        "Ple::right_kernel_for_column_into",
+        std::panic::AssertUnwindSafe(|| {
+            rk_ple.right_kernel_for_column_into(0, &mut long);
+        }),
+    );
+    assert_eq!(long, [Elem::<Gf8B>::from_raw(0xEF); 4]);
+
+    let empty = Ple::decompose(Matrix::<Gf8B>::zeros(0, 0).unwrap());
+    let mut empty_out: [Elem<Gf8B>; 0] = [];
+    common::assert_panics_with(
+        "Ple::right_kernel_for_column_into",
+        std::panic::AssertUnwindSafe(|| {
+            empty.right_kernel_for_column_into(0, &mut empty_out);
+        }),
+    );
+}

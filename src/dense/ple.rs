@@ -97,16 +97,49 @@ impl<F: FieldBuffer> Ple<F> {
     /// allocation-free counterpart of repeated [`Ple::decompose`] calls for
     /// fixed-geometry workloads.
     pub fn redecompose(&mut self, fill: impl FnOnce(&mut ViewMut<'_, F>)) {
-        let (rows, cols) = (self.lu.rows(), self.lu.cols());
-        self.active_rows = rows;
-        self.active_cols = cols;
+        self.redecompose_rect_with(self.lu.rows(), self.lu.cols(), fill);
+    }
+
+    /// Reuses this decomposition's backing storage to factor a `rows × cols`
+    /// active submatrix populated by `fill`.
+    ///
+    /// `fill` receives a zeroed `rows × cols` [`ViewMut`] over the top-left
+    /// active window and must write the next input. After `fill` returns, the
+    /// active shape becomes `rows × cols` and the decomposition, permutations,
+    /// and rank profiles are recomputed in place. Inactive rows and columns
+    /// outside that window are neither zeroed, read, nor factored. When `rows`
+    /// and `cols` fit within the backing capacity created by
+    /// [`Ple::decompose`], steady-state calls perform zero heap allocations.
+    ///
+    /// [`into_matrix`](Self::into_matrix) still reclaims the full backing
+    /// [`Matrix<F>`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `(rows, cols)` exceeds this decomposition's backing capacity.
+    /// This check runs before zeroing, modifying `self`, or calling `fill`.
+    #[track_caller]
+    pub fn redecompose_rect_with(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        fill: impl FnOnce(&mut ViewMut<'_, F>),
+    ) {
+        assert!(
+            rows <= self.lu.rows() && cols <= self.lu.cols(),
+            "Ple::redecompose_rect_with: active shape {rows}x{cols} exceeds backing capacity {}x{}",
+            self.lu.rows(),
+            self.lu.cols()
+        );
         {
-            let mut view = self.lu.as_view_mut();
+            let mut view = self.lu.as_rect_view_mut(rows, cols);
             for row in 0..rows {
                 view.row_mut(row).fill(0);
             }
             fill(&mut view);
         }
+        self.active_rows = rows;
+        self.active_cols = cols;
         self.redecompose_impl(panel_width::<F>(rows, cols), true);
     }
 

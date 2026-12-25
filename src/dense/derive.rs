@@ -261,24 +261,78 @@ impl<F: FieldBuffer> Ple<F> {
             "Ple::right_kernel_column_into: output length {} does not match {cols} columns",
             out.len()
         );
+        self.write_right_kernel_pos(rank + free_index, rank, out);
+    }
+
+    /// Computes the right-kernel basis vector (`A·x = 0`) associated with
+    /// original free column `col`, writing its `cols()` entries into `out`
+    /// without materializing the full kernel matrix or a second
+    /// factorization.
+    ///
+    /// The returned vector equals the column of [`Ple::right_kernel_into`]
+    /// corresponding to original column `col`: it has a one at `col`, zeros at
+    /// every other free position and at every index strictly greater than
+    /// `col`, and depends only on the pivots preceding `col` in the column
+    /// rank profile. Performs zero heap allocations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `out.len() != cols()`, if `col >= cols()`, or if `col` is a
+    /// pivot column of this factorization. All checks run before writing any
+    /// element of `out`.
+    #[track_caller]
+    pub fn right_kernel_for_column_into(&self, col: usize, out: &mut [Elem<F>]) {
+        let (cols, rank) = (self.cols(), self.rank());
+        assert_eq!(
+            out.len(),
+            cols,
+            "Ple::right_kernel_for_column_into: output length {} does not match {cols} columns",
+            out.len()
+        );
+        assert!(
+            col < cols,
+            "Ple::right_kernel_for_column_into: column {col} out of bounds for {cols} columns"
+        );
+        // Walk the column swaps forward to recover `pos = Q⁻¹(col)`.
+        let mut pos = col;
+        for (i, &j) in self.q_perm().swaps()[..rank].iter().enumerate() {
+            if pos == i {
+                pos = j;
+            } else if pos == j {
+                pos = i;
+            }
+        }
+        assert!(
+            pos >= rank,
+            "Ple::right_kernel_for_column_into: column {col} is a pivot column"
+        );
+        let piv_limit = self.col_rank_profile().partition_point(|&p| p < col);
+        self.write_right_kernel_pos(pos, piv_limit, out);
+    }
+
+    fn write_right_kernel_pos(&self, pos: usize, piv_limit: usize, out: &mut [Elem<F>]) {
+        let rank = self.rank();
         out.fill(Elem::<F>::ZERO);
         let lu = self.lu_matrix();
-        let free = rank + free_index;
-        for piv in (0..rank).rev() {
-            let mut acc = lu.get(piv, free);
-            for (term, &already) in out.iter().enumerate().take(rank).skip(piv + 1) {
+        for piv in (0..piv_limit).rev() {
+            let mut acc = lu.get(piv, pos);
+            for (term, &already) in out.iter().enumerate().take(piv_limit).skip(piv + 1) {
                 if already.is_zero() {
                     continue;
                 }
                 acc = acc.add(lu.get(piv, term).mul(already));
             }
-            let pivot = lu.get(piv, piv);
-            out[piv] = acc.neg().mul(pivot.inv());
+            if !acc.is_zero() {
+                let pivot = lu.get(piv, piv);
+                out[piv] = acc.neg().mul(pivot.inv());
+            }
         }
-        out[free] = Elem::<F>::ONE;
-        // x = Q·z: un-permute the active solution entries.
-        for (i, &j) in self.q_perm().swaps()[..cols].iter().enumerate().rev() {
-            out.swap(i, j);
+        out[pos] = Elem::<F>::ONE;
+        // x = Q·z: un-permute the active solution entries across pivot swaps.
+        for (i, &j) in self.q_perm().swaps()[..rank].iter().enumerate().rev() {
+            if i != j {
+                out.swap(i, j);
+            }
         }
     }
 

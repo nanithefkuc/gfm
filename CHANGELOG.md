@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `gfm::dense::Ple::right_kernel_for_column_into` for zero-allocation
+  original-column right-kernel basis extraction bounded by the column rank
+  profile.
+- `gfm::dense::Ple::redecompose_rect_with` for closure-based active rectangular
+  submatrix re-factorization within existing backing capacity.
+
+### Changed
+
+- Added a packed single-right-hand-side fast path to `gfm::bits::Ple::solve_into`
+  (plus an immediate return for zero right-hand-side columns), switched
+  `nrhs > 1` `solve_into` and `inverse_into` to byte-level `trailing_zeros`
+  bit scanning, and routed `BitMatrix::row_is_zero` through
+  `fgf::ops::bits::is_zero`.
+- Shared right-kernel column back-substitution between
+  `gfm::dense::Ple::right_kernel_column_into` and
+  `gfm::dense::Ple::right_kernel_for_column_into` (skipping zero accumulators
+  and un-permuting only the `0..rank` column-swap prefix), and delegated
+  `gfm::dense::Ple::redecompose` to `redecompose_rect_with`.
+- Added adaptive M4RI slab widths, trailing-row cutoffs that skip Gray-table
+  construction on small remainders, blocked triangular substitution for wide
+  right-hand sides in `gfm::bits`, and dedicated `bits_ops` and `incremental`
+  benchmarks. [#78](https://github.com/nanithefkuc/gfm/issues/78).
+
 ## [2.3.0] - 2026-12-20
 
 ### Added
