@@ -392,7 +392,7 @@ impl BitMatrix {
 
     /// Whether logical row `r` is entirely zero.
     pub(crate) fn row_is_zero(&self, r: usize) -> bool {
-        fgf::ops::bits::weight(self.row(r), self.cols()) == 0
+        fgf::ops::bits::is_zero(self.row(r), self.cols())
     }
 
     /// Copies the live bytes of `src`'s logical row `src_row` into `self`'s

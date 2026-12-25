@@ -351,7 +351,7 @@ fn det_matches_full_rank() {
 
 #[test]
 fn inverse_round_trips() {
-    for n in [1, 2, 3, 8, 33, 64, 65, 100] {
+    for n in [1, 2, 3, 8, 33, 63, 64, 65, 100, 129] {
         let a = naive_with_rank(n, n, n, 0x11E00 ^ (n as u64));
         let ple = Ple::decompose(bit_matrix(&a, n), &mut PleScratch::new());
         let mut inv = zeros(n, n);
@@ -807,4 +807,303 @@ fn wide_rowwise_right_kernel_matches_dense_and_annihilates() {
         let prod = naive_mul(&a, &naive_of(&k_bits));
         assert!(prod.iter().all(|row| row.iter().all(|&b| !b)));
     }
+}
+
+/// Builds a `BitMatrix` of exact rank `rank` directly in bit-packed form
+/// without cubic boolean matrix multiplication, so large word-boundary tests
+/// stay fast.
+fn bit_matrix_with_exact_rank(rows: usize, cols: usize, rank: usize, seed: u64) -> BitMatrix {
+    let mut m = zeros(rows, cols);
+    let mut st = seed | 1;
+    // Start with an upper-echelon matrix of rank `rank`.
+    for i in 0..rank {
+        m.set(i, i, true);
+        // Set a handful of deterministic upper entries, including near byte/word tails.
+        for _ in 0..8 {
+            if i + 1 < cols {
+                let j = i + 1 + draw(&mut st, cols - i - 1);
+                m.set(i, j, true);
+            }
+        }
+        if cols > 0 && draw(&mut st, 2) == 1 {
+            let tail = cols - 1;
+            if tail > i {
+                m.set(i, tail, true);
+            }
+        }
+    }
+    // Mix rows via invertible unit lower eliminations (adding earlier rows into later ones).
+    for dst in 1..rows {
+        let src_limit = dst.min(rank);
+        if src_limit == 0 {
+            continue;
+        }
+        let taps = draw(&mut st, 4) + 1;
+        for _ in 0..taps {
+            let src = draw(&mut st, src_limit);
+            let (row_src, row_dst) = (m.row(src).to_vec(), m.row(dst).to_vec());
+            for (c, byte) in row_src.iter().enumerate() {
+                for bit in 0..8 {
+                    let col = c * 8 + bit;
+                    if col < cols && ((byte >> bit) & 1) != 0 {
+                        let cur = ((row_dst[c] >> bit) & 1) != 0;
+                        m.set(dst, col, !cur);
+                    }
+                }
+            }
+        }
+    }
+    // Apply deterministic row and column permutations to exercise P and Q.
+    for i in 0..rows {
+        let j = i + draw(&mut st, rows - i);
+        m.swap_rows(i, j);
+    }
+    for _ in 0..cols.min(32) {
+        if cols >= 2 {
+            let c0 = draw(&mut st, cols);
+            let c1 = draw(&mut st, cols);
+            if c0 != c1 {
+                for r in 0..rows {
+                    let b0 = m.get(r, c0);
+                    let b1 = m.get(r, c1);
+                    if b0 != b1 {
+                        m.set(r, c0, b1);
+                        m.set(r, c1, b0);
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Multiplies `a` (`m × n`) by `x` (`n × s`) directly on `BitMatrix`.
+fn bit_mul(a: &BitMatrix, x: &BitMatrix) -> BitMatrix {
+    let mut out = zeros(a.rows(), x.cols());
+    for r in 0..a.rows() {
+        for c in 0..x.cols() {
+            let mut acc = false;
+            for k in 0..a.cols() {
+                acc ^= a.get(r, k) && x.get(k, c);
+            }
+            out.set(r, c, acc);
+        }
+    }
+    out
+}
+
+#[test]
+fn solve_nrhs_zero_one_multi_across_boundaries_and_maps() {
+    let mut scratch = SolveScratch::new();
+    let mut ple_scratch = PleScratch::new();
+
+    // 1. Degenerate shapes across nrhs in {0, 1, 3}.
+    for (m, n) in [(0, 0), (0, 1), (0, 9), (1, 0), (9, 0)] {
+        let a = zeros(m, n);
+        let ple = Ple::decompose(a.clone(), &mut ple_scratch);
+        for nrhs in [0, 1, 3] {
+            let rhs = zeros(m, nrhs);
+            let mut out = zeros(n, nrhs);
+            ple.solve_into(&rhs, &mut out, &mut scratch).unwrap();
+            assert_eq!(out, zeros(n, nrhs));
+        }
+    }
+
+    // 2. Differential vs dense::Ple<Gf8B> across nrhs in {0, 1, 3}, ranks,
+    //    rectangular shapes, word boundaries, and non-identity rhs/out row maps.
+    let mut cases: Vec<(usize, usize, usize)> = Vec::new();
+    for &(m, n) in &[
+        (1, 1),
+        (7, 9),
+        (9, 7),
+        (8, 8),
+        (9, 9),
+        (12, 17),
+        (17, 12),
+        (63, 63),
+        (64, 64),
+        (65, 65),
+        (64, 67),
+        (67, 64),
+    ] {
+        for rank in rank_samples(m, n) {
+            cases.push((m, n, rank));
+        }
+    }
+    for &(m, n, rank) in &[
+        (127, 127, 0),
+        (127, 127, 64),
+        (127, 127, 127),
+        (128, 128, 127),
+        (128, 128, 128),
+        (129, 129, 128),
+        (129, 129, 129),
+    ] {
+        cases.push((m, n, rank));
+    }
+    for (idx, (m, n, rank)) in cases.into_iter().enumerate() {
+        let seed = 0x5110 ^ (idx as u64) ^ ((m << 8 | n | rank << 18) as u64);
+        let a_naive = naive_with_rank(m, n, rank, seed);
+        let a_bits = bit_matrix(&a_naive, n);
+        let bits_ple = Ple::decompose(a_bits, &mut ple_scratch);
+        let dense_ple = DensePle::decompose(dense_matrix(&a_naive, n));
+
+        for nrhs in [0, 1, 3] {
+            let x_true = naive_noise(n, nrhs, seed ^ 0xA11A ^ nrhs as u64);
+            let b_naive = naive_mul(&a_naive, &x_true);
+            let mut b_bits = bit_matrix(&b_naive, nrhs);
+            let mut out_bits = zeros(n, nrhs);
+            // Force non-identity row maps on both rhs and out when m/n >= 2.
+            if m >= 2 {
+                // Swap physical mapping while keeping logical content unchanged.
+                let row0 = b_bits.row(0).to_vec();
+                let row_last = b_bits.row(m - 1).to_vec();
+                b_bits.swap_rows(0, m - 1);
+                for bit in 0..nrhs {
+                    b_bits.set(0, bit, (row0[bit / 8] >> (bit % 8)) & 1 != 0);
+                    b_bits.set(m - 1, bit, (row_last[bit / 8] >> (bit % 8)) & 1 != 0);
+                }
+            }
+            if n >= 2 {
+                out_bits.swap_rows(0, n - 1);
+            }
+            bits_ple
+                .solve_into(&b_bits, &mut out_bits, &mut scratch)
+                .unwrap();
+
+            let mut out_dense = Matrix::<Gf8B>::zeros(n, nrhs).unwrap();
+            let mut d_scratch = gfm::dense::SolveScratch::<Gf8B>::new();
+            dense_ple
+                .solve_into(
+                    &dense_matrix(&b_naive, nrhs),
+                    &mut out_dense,
+                    &mut d_scratch,
+                )
+                .unwrap();
+            assert_bits_eq(
+                &out_bits,
+                &out_dense,
+                &format!("solve ({m},{n},r{rank},nrhs={nrhs})"),
+            );
+            assert_eq!(naive_mul(&a_naive, &naive_of(&out_bits)), b_naive);
+        }
+    }
+
+    // 3. Large word boundaries (511, 512, 513) and rank boundaries
+    //    {0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 511, 512, 513}.
+    for &(m, n, rank) in &[
+        (511, 511, 0),
+        (511, 511, 1),
+        (511, 511, 7),
+        (511, 511, 8),
+        (511, 511, 9),
+        (511, 511, 63),
+        (511, 511, 64),
+        (511, 511, 65),
+        (511, 511, 127),
+        (511, 511, 128),
+        (511, 511, 129),
+        (511, 511, 511),
+        (512, 512, 511),
+        (512, 512, 512),
+        (513, 513, 512),
+        (513, 513, 513),
+        (516, 513, 512),
+        (510, 513, 509),
+    ] {
+        let seed = 0x9911 ^ ((m << 10 | n | rank << 20) as u64);
+        let a = bit_matrix_with_exact_rank(m, n, rank, seed);
+        let ple = Ple::decompose(a.clone(), &mut ple_scratch);
+        assert_eq!(ple.rank(), rank, "synthetic rank at ({m},{n})");
+        for nrhs in [0, 1, 3] {
+            let mut x_true = zeros(n, nrhs);
+            let mut st = seed ^ 0xBEEF ^ nrhs as u64;
+            for r in 0..n {
+                for c in 0..nrhs {
+                    x_true.set(r, c, draw(&mut st, 2) == 1);
+                }
+            }
+            let b = bit_mul(&a, &x_true);
+            let mut out = zeros(n, nrhs);
+            ple.solve_into(&b, &mut out, &mut scratch).unwrap();
+            assert_eq!(
+                bit_mul(&a, &out),
+                b,
+                "A*x != b at ({m},{n},r{rank},nrhs={nrhs})"
+            );
+        }
+    }
+}
+
+#[test]
+fn solve_inconsistent_and_e3_panics_for_single_and_multi_rhs() {
+    let mut scratch = SolveScratch::new();
+    let mut ple_scratch = PleScratch::new();
+
+    // Rank 0 inconsistency on nrhs = 1 and nrhs = 3 reports exact original row.
+    let z = zeros(5, 4);
+    let zple = Ple::decompose(z, &mut ple_scratch);
+    for nrhs in [1, 3] {
+        let mut rhs = zeros(5, nrhs);
+        rhs.set(3, nrhs - 1, true);
+        let mut out = bit_matrix(&naive_noise(4, nrhs, 0x7777 ^ nrhs as u64), nrhs);
+        out.swap_rows(0, 3);
+        let before = out.clone();
+        let err = zple.solve_into(&rhs, &mut out, &mut scratch).unwrap_err();
+        assert_eq!(err.row, 3);
+        assert_eq!(out, before);
+    }
+
+    // Non-identity P permutation on nrhs = 1 and nrhs = 3, plus non-identity rhs/out maps.
+    let a = BitMatrix::from_rows(4, 2, &[0b00, 0b01, 0b10, 0b00]).unwrap();
+    let ple = Ple::decompose(a, &mut ple_scratch);
+    for nrhs in [1, 3] {
+        let mut rhs = zeros(4, nrhs);
+        rhs.set(3, nrhs - 1, true);
+        // Apply a non-identity map to rhs while keeping its logical rows equal.
+        let r0 = rhs.row(0).to_vec();
+        let r3 = rhs.row(3).to_vec();
+        rhs.swap_rows(0, 3);
+        for c in 0..nrhs {
+            rhs.set(0, c, (r0[c / 8] >> (c % 8)) & 1 != 0);
+            rhs.set(3, c, (r3[c / 8] >> (c % 8)) & 1 != 0);
+        }
+        let mut out = bit_matrix(&naive_noise(2, nrhs, 0x8888 ^ nrhs as u64), nrhs);
+        out.swap_rows(0, 1);
+        let before = out.clone();
+        let err = ple.solve_into(&rhs, &mut out, &mut scratch).unwrap_err();
+        assert_eq!(err.row, 3);
+        assert_eq!(out, before);
+    }
+
+    // Non-zero rank with word-boundary row inconsistency on nrhs = 1.
+    let a = bit_matrix_with_exact_rank(70, 66, 65, 0x6543);
+    let ple = Ple::decompose(a.clone(), &mut ple_scratch);
+    assert_eq!(ple.rank(), 65);
+    let mut x_true = zeros(66, 1);
+    for r in 0..66 {
+        x_true.set(r, 0, r % 3 == 0);
+    }
+    let mut rhs = bit_mul(&a, &x_true);
+    // Find a row not in pivot_rows and flip its RHS bit.
+    let bad_row = (0..70)
+        .find(|r| !ple.pivot_rows().contains(r))
+        .expect("dependent row exists");
+    rhs.set(bad_row, 0, !rhs.get(bad_row, 0));
+    let mut out = bit_matrix(&naive_noise(66, 1, 0x1234), 1);
+    let before = out.clone();
+    let err = ple.solve_into(&rhs, &mut out, &mut scratch).unwrap_err();
+    assert!(!ple.pivot_rows().contains(&err.row) && err.row < 70);
+    assert_eq!(out, before);
+
+    // E3 shape panics leave out untouched.
+    let mut sentinel = bit_matrix(&naive_noise(2, 1, 0x5555), 1);
+    let before = sentinel.clone();
+    common::assert_panics_with(
+        "bits::Ple::solve_into",
+        std::panic::AssertUnwindSafe(|| {
+            let _ = ple.solve_into(&zeros(3, 1), &mut sentinel, &mut scratch);
+        }),
+    );
+    assert_eq!(sentinel, before);
 }

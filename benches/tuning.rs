@@ -13,7 +13,9 @@ use fgf::{Elem, FieldBuffer, FieldElem};
 type Gf8B = fgf::FiniteField<2, 8, fgf::binary::Polynomial<{ fgf::binary::AES }>>;
 type Gf8D = fgf::FiniteField<2, 8, fgf::binary::Polynomial<{ fgf::binary::RS }>>;
 type Gf16 = fgf::FiniteField<2, 16, fgf::extension::Extension<fgf::binary::Rijndael16, 2>>;
-use gfm::bits::{BitMatrix, Ple as BitPle, PleScratch as BitPleScratch};
+use gfm::bits::{
+    BitMatrix, Ple as BitPle, PleScratch as BitPleScratch, SolveScratch as BitSolveScratch,
+};
 use gfm::dense::{Matrix, Ple, SmallMatrix, SolveScratch};
 use gfm::internals::{BitPleInternals, PleInternals};
 
@@ -262,6 +264,144 @@ fn bench_small<F: FieldBuffer>(c: &mut Criterion, suffix: &str) {
     group.finish();
 }
 
+fn bench_bits_solve(c: &mut Criterion) {
+    let mut group = c.benchmark_group("bits_ple_solve");
+    group.sample_size(10);
+    group.measurement_time(Duration::from_secs(3));
+    for n in [64usize, 128, 256, 512, 1024] {
+        let mut matrix = BitMatrix::zeros(n, n).unwrap();
+        let mut state = 0x5017 ^ n as u64;
+        for row in 0..n {
+            matrix.set(row, row, true);
+            for col in (row + 1)..n {
+                if next(&mut state) >> 63 != 0 {
+                    matrix.set(row, col, true);
+                }
+            }
+        }
+        let mut rhs = BitMatrix::zeros(n, 1).unwrap();
+        for row in 0..n {
+            rhs.set(row, 0, next(&mut state) >> 63 != 0);
+        }
+        let ple = BitPle::decompose(matrix, &mut BitPleScratch::new());
+        assert_eq!(ple.rank(), n, "bits_ple_solve fixture must be full rank");
+        let mut out = BitMatrix::zeros(n, 1).unwrap();
+        let mut scratch = BitSolveScratch::new();
+        ple.solve_into(&rhs, &mut out, &mut scratch).unwrap();
+        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
+            b.iter(|| {
+                ple.solve_into(black_box(&rhs), black_box(&mut out), &mut scratch)
+                    .unwrap();
+                black_box(&out);
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_dense_orig_col_kernel(c: &mut Criterion) {
+    let mut group = c.benchmark_group("dense_ple_orig_col_kernel");
+    group.sample_size(10);
+    group.measurement_time(Duration::from_secs(3));
+    for (rows, cols) in [(64usize, 96usize), (128, 192)] {
+        let rank = rows - 4;
+        let col = rows / 2;
+        let (cap_r, cap_c) = (rows + 16, cols + 16);
+        let mut state = 0xA600 ^ ((rows << 8 | cols) as u64);
+        let mut src = Matrix::<Gf8B>::zeros(rows, cols).unwrap();
+        // Build a rank-deficient AG-shaped fixture where `col` is a linear
+        // combination of earlier columns `0..col`.
+        let mut basis = vec![vec![Elem::<Gf8B>::ZERO; cols]; rank];
+        for r in 0..rank {
+            for c_idx in 0..cols {
+                basis[r][c_idx] = if c_idx == col {
+                    Elem::<Gf8B>::ZERO
+                } else {
+                    random_elem::<Gf8B>(&mut state)
+                };
+            }
+            if r < col {
+                basis[r][r] = Elem::<Gf8B>::ONE;
+            }
+        }
+        // Make column `col` depend on columns `0..col.min(rank)`.
+        for r in 0..rank {
+            let mut acc = Elem::<Gf8B>::ZERO;
+            for k in 0..col.min(rank) {
+                if k % 3 == 0 {
+                    acc = acc.add(basis[r][k]);
+                }
+            }
+            basis[r][col] = acc;
+        }
+        for r in 0..rows {
+            for c_idx in 0..cols {
+                if r < rank {
+                    src.set(r, c_idx, basis[r][c_idx]);
+                } else {
+                    // Dependent trailing row: sum of two basis rows.
+                    let v = basis[r % rank][c_idx].add(basis[(r + 1) % rank][c_idx]);
+                    src.set(r, c_idx, v);
+                }
+            }
+        }
+        let id = format!("{rows}x{cols}");
+        let mut fill_mat = Matrix::<Gf8B>::zeros(rows, cols).unwrap();
+        let mut ple_full = Ple::decompose(Matrix::<Gf8B>::zeros(cap_r, cap_c).unwrap());
+        let mut ple_prefix = Ple::decompose(Matrix::<Gf8B>::zeros(cap_r, cap_c).unwrap());
+        let mut ple_new = Ple::decompose(Matrix::<Gf8B>::zeros(cap_r, cap_c).unwrap());
+        let mut k_old = vec![Elem::<Gf8B>::ZERO; cols];
+        let mut k_new = vec![Elem::<Gf8B>::ZERO; cols];
+
+        // Confirm both paths produce the exact same kernel vector.
+        for r in 0..rows {
+            fill_mat.row_mut(r).copy_from_slice(src.row(r));
+        }
+        ple_full.redecompose_rect(&fill_mat, rows, cols);
+        assert!(!ple_full.col_rank_profile().contains(&col));
+        ple_prefix.redecompose_rect(&fill_mat, rows, col + 1);
+        let prefix_free = col - ple_prefix.rank();
+        ple_prefix.right_kernel_column_into(prefix_free, &mut k_old[..=col]);
+        ple_new.redecompose_rect_with(rows, cols, |view| {
+            for r in 0..rows {
+                view.row_mut(r).copy_from_slice(src.row(r));
+            }
+        });
+        ple_new.right_kernel_for_column_into(col, &mut k_new);
+        assert_eq!(k_old, k_new);
+
+        group.bench_with_input(BenchmarkId::new("old_2fact_copy", &id), &id, |b, _| {
+            b.iter(|| {
+                for r in 0..rows {
+                    fill_mat.row_mut(r).copy_from_slice(black_box(src.row(r)));
+                }
+                ple_full.redecompose_rect(&fill_mat, rows, cols);
+                ple_prefix.redecompose_rect(&fill_mat, rows, col + 1);
+                k_old.fill(Elem::<Gf8B>::ZERO);
+                let free_idx = col - ple_prefix.rank();
+                ple_prefix.right_kernel_column_into(free_idx, &mut k_old[..=col]);
+                black_box(&k_old);
+            });
+        });
+        group.bench_with_input(
+            BenchmarkId::new("new_rect_with_orig_col", &id),
+            &id,
+            |b, _| {
+                b.iter(|| {
+                    ple_new.redecompose_rect_with(rows, cols, |view| {
+                        for r in 0..rows {
+                            view.row_mut(r).copy_from_slice(black_box(src.row(r)));
+                        }
+                    });
+                    ple_new.right_kernel_for_column_into(col, &mut k_new);
+                    black_box(&k_new);
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
 fn benchmarks(c: &mut Criterion) {
     bench_dense::<Gf8B>(c, "gf8b");
     bench_dense::<Gf8D>(c, "gf8d");
@@ -270,6 +410,8 @@ fn benchmarks(c: &mut Criterion) {
     bench_dense_ple_full_rank::<Gf8D>(c, "gf8d");
     bench_dense_ple_full_rank::<Gf16>(c, "gf16");
     bench_bits(c);
+    bench_bits_solve(c);
+    bench_dense_orig_col_kernel(c);
     bench_small::<Gf8B>(c, "gf8b");
     bench_small::<Gf8D>(c, "gf8d");
 }

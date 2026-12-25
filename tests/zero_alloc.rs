@@ -547,3 +547,111 @@ fn redecompose_rect_bits_redecompose_and_level3_queries_do_not_allocate() {
     black_box(kcol);
     black_box(ple.rank());
 }
+
+#[test]
+fn wave2_bits_single_solve_and_rect_with_kernel_do_not_allocate() {
+    use common::Mersenne31;
+
+    let _ = fgf::backend_for::<Gf8B>();
+    let _ = fgf::backend_for::<Mersenne31>();
+
+    // 1. bits::Ple::solve_into (nrhs == 1): warm on rank 0, then redecompose
+    //    to full rank across a 64-bit word boundary and re-solve with 0 allocs.
+    let n = 73usize;
+    let mut b_scratch = BitPleScratch::new();
+    let mut b_ple = BitPle::decompose(BitMatrix::zeros(n, n).unwrap(), &mut b_scratch);
+    assert_eq!(b_ple.rank(), 0);
+    let zero_rhs = BitMatrix::zeros(n, 1).unwrap();
+    let mut b_sol = BitMatrix::zeros(n, 1).unwrap();
+    let mut b_solve_scratch = BitSolveScratch::new();
+    b_ple
+        .solve_into(&zero_rhs, &mut b_sol, &mut b_solve_scratch)
+        .unwrap();
+
+    let mut b_full = BitMatrix::zeros(n, n).unwrap();
+    for r in 0..n {
+        b_full.set(r, r, true);
+        for c in (r + 1)..n {
+            if (r * 7 + c * 3).is_multiple_of(5) {
+                b_full.set(r, c, true);
+            }
+        }
+    }
+    b_ple.redecompose(&b_full, &mut b_scratch);
+    assert_eq!(b_ple.rank(), n);
+    let mut b_rhs = BitMatrix::zeros(n, 1).unwrap();
+    for r in 0..n {
+        b_rhs.set(r, 0, (r * 3 + 1).is_multiple_of(2));
+    }
+
+    let start = alloc_count();
+    b_ple
+        .solve_into(&b_rhs, &mut b_sol, &mut b_solve_scratch)
+        .unwrap();
+    assert_eq!(
+        alloc_count() - start,
+        0,
+        "bits::Ple::solve_into (nrhs == 1) allocated after rank-0 warm-up"
+    );
+    for r in 0..n {
+        let mut acc = false;
+        for c in 0..n {
+            acc ^= b_full.get(r, c) && b_sol.get(c, 0);
+        }
+        assert_eq!(acc, b_rhs.get(r, 0));
+    }
+
+    // 2. dense::Ple::redecompose_rect_with + right_kernel_for_column_into
+    //    for Gf8B and Mersenne31.
+    let (cap_r, cap_c) = (96usize, 96usize);
+    let (act_r, act_c) = (64usize, 66usize);
+
+    let mut ple_gf8 = Ple::decompose(Matrix::<Gf8B>::zeros(cap_r, cap_c).unwrap());
+    let gf8_data = noise(act_r * act_c, 0xF101);
+    let mut kcol_gf8 = vec![Elem::<Gf8B>::ZERO; act_c];
+
+    let mut ple_m31 = Ple::decompose(Matrix::<Mersenne31>::zeros(cap_r, cap_c).unwrap());
+    let m31_rows: Vec<Vec<Elem<Mersenne31>>> = (0..act_r)
+        .map(|r| {
+            let bytes = noise(act_c * 4, 0xF201 + r as u64);
+            (0..act_c)
+                .map(|c| {
+                    if c == 0 || c == act_c - 1 {
+                        Elem::<Mersenne31>::ZERO
+                    } else {
+                        <Mersenne31 as fgf::FieldBuffer>::decode(&bytes[c * 4..(c + 1) * 4])
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut kcol_m31 = vec![Elem::<Mersenne31>::ZERO; act_c];
+
+    let start = alloc_count();
+    ple_gf8.redecompose_rect_with(act_r, act_c, |view| {
+        for r in 0..act_r {
+            let row = view.row_mut(r);
+            row.copy_from_slice(&gf8_data[r * act_c..(r + 1) * act_c]);
+            row[0] = 0;
+            row[act_c - 1] = 0;
+        }
+    });
+    ple_gf8.right_kernel_for_column_into(0, &mut kcol_gf8);
+    ple_gf8.right_kernel_for_column_into(act_c - 1, &mut kcol_gf8);
+
+    ple_m31.redecompose_rect_with(act_r, act_c, |view| {
+        for (r, src) in m31_rows.iter().enumerate() {
+            for (c, &val) in src.iter().enumerate() {
+                view.set(r, c, val);
+            }
+        }
+    });
+    ple_m31.right_kernel_for_column_into(0, &mut kcol_m31);
+    ple_m31.right_kernel_for_column_into(act_c - 1, &mut kcol_m31);
+    assert_eq!(
+        alloc_count() - start,
+        0,
+        "redecompose_rect_with or right_kernel_for_column_into allocated"
+    );
+    black_box((kcol_gf8, kcol_m31));
+}

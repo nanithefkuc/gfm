@@ -160,11 +160,13 @@ pub fn gfm::dense::Ple<F>::pivot_rows(&self) -> &[usize]
 pub const fn gfm::dense::Ple<F>::rank(&self) -> usize
 pub fn gfm::dense::Ple<F>::redecompose(&mut self, impl core::ops::function::FnOnce(&mut gfm::dense::ViewMut<'_, F>))
 pub fn gfm::dense::Ple<F>::redecompose_rect(&mut self, &gfm::dense::Matrix<F>, usize, usize)
+pub fn gfm::dense::Ple<F>::redecompose_rect_with(&mut self, usize, usize, impl core::ops::function::FnOnce(&mut gfm::dense::ViewMut<'_, F>))
 pub const fn gfm::dense::Ple<F>::rows(&self) -> usize
 impl<F: fgf::field::FieldBuffer> gfm::dense::Ple<F>
 pub fn gfm::dense::Ple<F>::det(&self) -> fgf::field::Elem<F>
 pub fn gfm::dense::Ple<F>::inverse_into(&self, &mut gfm::dense::Matrix<F>) -> core::result::Result<(), gfm::SingularError>
 pub fn gfm::dense::Ple<F>::right_kernel_column_into(&self, usize, &mut [fgf::field::Elem<F>])
+pub fn gfm::dense::Ple<F>::right_kernel_for_column_into(&self, usize, &mut [fgf::field::Elem<F>])
 pub fn gfm::dense::Ple<F>::right_kernel_into(&self, &mut gfm::dense::Matrix<F>)
 pub fn gfm::dense::Ple<F>::rref_into(&self, &mut gfm::dense::Matrix<F>)
 pub fn gfm::dense::Ple<F>::solve_into(&self, &gfm::dense::Matrix<F>, &mut gfm::dense::Matrix<F>, &mut gfm::dense::SolveScratch<F>) -> core::result::Result<(), gfm::InconsistentError>
