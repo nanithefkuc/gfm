@@ -39,7 +39,7 @@ compatible `fgf` releases so Cargo unifies one field type:
 
 ```toml
 [dependencies]
-gfm = "2.2.4"
+gfm = "2.4.0"
 fgf = "4.5.0"
 ```
 
